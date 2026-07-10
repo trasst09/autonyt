@@ -1,0 +1,5 @@
+openai
+piper-tts
+faster-whisper
+python-dotenv
+tenacity
