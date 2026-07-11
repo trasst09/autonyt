@@ -1,7 +1,11 @@
+.venv/
 work/
 output/
+assets/
 voices/
 __pycache__/
 *.pyc
 .env
 logs/
+.api_usage.json
+.api_usage.json.tmp

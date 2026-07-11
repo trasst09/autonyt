@@ -27,7 +27,8 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          # 3.10: the RVC voice stack (fairseq) doesn't run on 3.11+.
+          python-version: "3.10"
 
       - name: Install ffmpeg
         run: |
@@ -38,22 +39,15 @@ jobs:
         run: |
           pip install -r requirements.txt
 
-      - name: Download Piper voice model
-        run: |
-          mkdir -p voices
-          curl -L -o voices/en_US-lessac-medium.onnx \
-            https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/lessac/medium/en_US-lessac-medium.onnx
-          curl -L -o voices/en_US-lessac-medium.onnx.json \
-            https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/lessac/medium/en_US-lessac-medium.onnx.json
-
       - name: Run smoke test
+        env:
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
         run: |
           python test_pipeline.py
 
       - name: Generate videos
         env:
-          NEMOTRON_API_KEY: ${{ secrets.NEMOTRON_API_KEY }}
-          NEMOTRON_BASE_URL: ${{ secrets.NEMOTRON_BASE_URL }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
         run: |
           python main.py \
             --topic "${{ github.event.inputs.topic || 'economics' }}" \

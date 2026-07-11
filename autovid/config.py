@@ -1,11 +1,12 @@
 """
 Central config.
 
-Secrets (API key, base URL) are loaded from environment variables / a local
-.env file via python-dotenv -- never hardcode them here or commit them.
+Secrets (API key) are loaded from environment variables / a local .env file
+via python-dotenv -- never hardcode them here or commit them.
 
-Copy .env.example to .env and fill in NEMOTRON_API_KEY (and NEMOTRON_BASE_URL
-if you're not using the NVIDIA integrate endpoint) before running main.py.
+Copy .env.example to .env and fill in OPENROUTER_API_KEY before running main.py.
+The script step uses OpenRouter (OpenAI-compatible); TTS, captions, and video
+are all local/free.
 """
 
 import os
@@ -14,33 +15,104 @@ from dotenv import load_dotenv
 
 load_dotenv()  # reads a local .env file if present; no-op if it doesn't exist
 
-# --- Nemotron / OpenAI-compatible endpoint ---
-# Secrets: must come from the environment (.env or real env vars).
-NEMOTRON_API_KEY = os.environ.get("NEMOTRON_API_KEY", "")
-NEMOTRON_BASE_URL = os.environ.get("NEMOTRON_BASE_URL", "https://integrate.api.nvidia.com/v1")
+# --- OpenRouter (OpenAI-compatible chat endpoint) ---
+# Secret: must come from the environment (.env or a real env var).
+OPENROUTER_API_KEY = os.environ.get("OPENROUTER_API_KEY", "")
+OPENAI_BASE_URL = os.environ.get("OPENAI_BASE_URL", "https://openrouter.ai/api/v1")
 
-# Non-secret default: fine to hardcode, override with NEMOTRON_MODEL env var if desired.
-NEMOTRON_MODEL = os.environ.get("NEMOTRON_MODEL", "nvidia/llama-3.1-nemotron-70b-instruct")
+# Free model on OpenRouter, good at short script writing + JSON. Override with
+# OPENAI_CHAT_MODEL (e.g. a paid model, or another :free one) if you like.
+CHAT_MODEL = os.environ.get("OPENAI_CHAT_MODEL", "nvidia/nemotron-3-ultra-550b-a55b:free")
 
-# --- Piper TTS ---
-PIPER_VOICE_PATH = os.environ.get("PIPER_VOICE_PATH", "voices/en_US-lessac-medium.onnx")
+# Captions are timed by transcribing the narration with faster-whisper
+# ('base.en', CPU int8 -- downloaded on first run), with the generated script as
+# a text backup for mis-heard words. See captions.py.
+
+# --- Voice (free) ---
+# Fallback base voice (edge-tts, free) if a character doesn't specify one.
+BASE_TTS_VOICE = os.environ.get("BASE_TTS_VOICE", "en-US-GuyNeural")
+# Speech rate for short-form pacing. edge-tts syntax, e.g. "+25%", "-10%".
+TTS_RATE = os.environ.get("TTS_RATE", "+25%")
+# RVC voice conversion runs on the GPU (cuda:0) when available -- it's sub-second
+# per line on this RTX 4060. tts_gen.resolve_device() automatically falls back to
+# CPU if CUDA isn't available, so this is safe on GPU-less machines too. Force CPU
+# with RVC_DEVICE=cpu:0 (much slower -- only if the GPU path misbehaves).
+RVC_DEVICE = os.environ.get("RVC_DEVICE", "cuda:0")
+# Require every character's voice to go through RVC. When set (default), a failed
+# or missing RVC conversion is a hard error instead of silently falling back to
+# the plain edge-tts base voice. Set REQUIRE_RVC=0 to allow the base-voice fallback.
+REQUIRE_RVC = os.environ.get("REQUIRE_RVC", "1").lower() not in ("0", "false", "no", "")
+
+# --- Characters ---
+# Index mapping each character -> on-screen image + voice. See characters.json.
+CHARACTERS_INDEX = os.environ.get("CHARACTERS_INDEX", "assets/characters.json")
+DEFAULT_CHARACTER = os.environ.get("DEFAULT_CHARACTER", "peter")
+# Character overlay: width as a fraction of the frame, and bottom margin in px.
+CHARACTER_WIDTH_FRAC = float(os.environ.get("CHARACTER_WIDTH_FRAC", "0.5"))
+CHARACTER_MARGIN = int(os.environ.get("CHARACTER_MARGIN", "80"))
 
 # --- Video output settings ---
 VIDEO_WIDTH = 1080
 VIDEO_HEIGHT = 1920
 FPS = 30
+# Hard cap on final video length (short-form). Scripts target under this, and
+# assembly truncates anything longer as a safety net.
+MAX_SECONDS = int(os.environ.get("MAX_SECONDS", "60"))
+
+# Video encoder. "libx264" is CPU (default, always works). "h264_nvenc" uses the
+# GPU -- but this ffmpeg build needs Nvidia driver >= 610 for it (you're on
+# 595.95), so it's off by default. After updating the driver, set
+# VIDEO_ENCODER=h264_nvenc in .env. Encoding auto-falls back to libx264 if NVENC
+# fails, so flipping it on is safe (see ffmpeg_util.run_encode).
+VIDEO_ENCODER = os.environ.get("VIDEO_ENCODER", "libx264")
+
+
+def vcodec_args(encoder=None):
+    enc = encoder or VIDEO_ENCODER
+    if enc == "h264_nvenc":
+        return ["-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr",
+                "-cq", "23", "-b:v", "0", "-pix_fmt", "yuv420p"]
+    return ["-c:v", "libx264", "-pix_fmt", "yuv420p"]
+
+# --- Stock images (optional; a relevant image is shown near the top of each video) ---
+# Free keys: https://www.pexels.com/api/ and https://pixabay.com/api/docs/
+# Set either or both in .env; if neither is set, videos build without a top image.
+PEXELS_API_KEY = os.environ.get("PEXELS_API_KEY", "")
+PIXABAY_API_KEY = os.environ.get("PIXABAY_API_KEY", "")
+# Top image overlay geometry: width as a fraction of the frame, top margin in px.
+IMAGE_WIDTH_FRAC = float(os.environ.get("IMAGE_WIDTH_FRAC", "0.9"))
+IMAGE_MARGIN_TOP = int(os.environ.get("IMAGE_MARGIN_TOP", "120"))
+# How many images to cycle through the video (one per script "scene"). The
+# script step picks this many visual keywords; each image shows for its slice of
+# the runtime. 1 = the old single-image behaviour.
+IMAGE_COUNT = int(os.environ.get("IMAGE_COUNT", "4"))
+# Cross-run call ticker (keeps us under the free-tier rate limits; see ratelimit.py).
+API_USAGE_FILE = os.environ.get("API_USAGE_FILE", ".api_usage.json")
+
+# --- Backgrounds ---
+# Folder of gameplay clips; a random one is picked per video. Drop more .mp4s
+# in here to add variety. Empty folder -> procedural gradient fallback.
+BACKGROUND_DIR = os.environ.get("BACKGROUND_DIR", "assets/backgrounds")
 
 # --- Directories ---
 WORK_DIR = "work"
 OUTPUT_DIR = "output"
 
 
-def require_nemotron_key():
-    """Call this before any real Nemotron API call. Raises a clear error if
-    no API key has been configured, instead of letting the OpenAI client
-    fail with an opaque 401 later."""
-    if not NEMOTRON_API_KEY:
+def require_api_key():
+    """Call this before the script step. Raises a clear error if no API key has
+    been configured, instead of letting the client fail with an opaque 401."""
+    if not OPENROUTER_API_KEY:
         raise RuntimeError(
-            "NEMOTRON_API_KEY is not set. Copy .env.example to .env and fill "
-            "in your key, or export NEMOTRON_API_KEY in your shell."
+            "OPENROUTER_API_KEY is not set. Put your OpenRouter key in .env "
+            "(OPENROUTER_API_KEY=...), or export it in your shell. Get one at "
+            "https://openrouter.ai/keys"
         )
+
+
+def get_client():
+    """OpenAI-compatible client pointed at OpenRouter, used by the script step."""
+    from openai import OpenAI
+
+    require_api_key()
+    return OpenAI(api_key=OPENROUTER_API_KEY, base_url=OPENAI_BASE_URL)

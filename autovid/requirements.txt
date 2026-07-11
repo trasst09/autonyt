@@ -1,5 +1,17 @@
+# NOTE: the RVC voice stack (rvc-python -> fairseq) needs Python 3.10.
+# A ready-to-use .venv on Python 3.10 with everything below is already set up;
+# you normally don't need to reinstall. To rebuild from scratch:
+#   uv venv --python 3.10 .venv
+#   uv pip install --python .venv/Scripts/python.exe -r requirements.txt
 openai
-piper-tts
-faster-whisper
 python-dotenv
 tenacity
+edge-tts
+faster-whisper
+rvc-python
+flask
+# This installs CPU-only torch, which is all you need -- RVC runs on CPU by
+# default (config.RVC_DEVICE). Optional GPU speedup: set RVC_DEVICE=cuda:0 and
+# reinstall the CUDA torch build (see README "GPU" section):
+#   uv pip install --python .venv/Scripts/python.exe torch==2.13.0 torchaudio==2.11.0 \
+#     --index-url https://download.pytorch.org/whl/cu126 --reinstall-package torch --reinstall-package torchaudio

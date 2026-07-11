@@ -5,7 +5,8 @@ Combines a background video + narration audio + .ass captions into the final MP4
 import logging
 import os
 import shutil
-import subprocess
+
+import ffmpeg_util
 
 log = logging.getLogger(__name__)
 
@@ -36,34 +37,60 @@ def _escape_for_filtergraph(path: str) -> str:
     return p
 
 
-def assemble(background_path: str, audio_path: str, ass_path: str, out_path: str):
+def assemble(background_path: str, audio_path: str, ass_path: str, out_path: str,
+             overlays=None):
+    """Combine background + audio + captions into out_path.
+
+    `overlays`: list of {"image": path, "start"?: sec, "end"?: sec, "pos"?: str,
+    "width_frac"?: float}. Each image is scaled to `width_frac` of the frame
+    (default CHARACTER_WIDTH_FRAC) and drawn at `pos` (default bottom-center);
+    if start/end are given it's only visible in that window (used for dialogue --
+    the current speaker shows). Omit for no overlays.
+    """
     _check_ffmpeg()
 
     os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
 
-    ass_escaped = _escape_for_filtergraph(ass_path)
-    vf = f"ass='{ass_escaped}'"
+    import config
 
-    cmd = [
-        "ffmpeg", "-y",
-        "-i", background_path,
-        "-i", audio_path,
-        "-vf", vf,
-        "-map", "0:v:0",
-        "-map", "1:a:0",
-        "-c:v", "libx264",
-        "-c:a", "aac",
-        "-shortest",
-        out_path,
-    ]
-    log.info("Assembling final video -> %s", out_path)
-    result = subprocess.run(cmd, capture_output=True)
-    if result.returncode != 0:
-        raise RuntimeError(
-            f"ffmpeg failed assembling '{out_path}' (exit code "
-            f"{result.returncode}).\nstderr:\n"
-            f"{result.stderr.decode('utf-8', errors='replace')}"
-        )
+    ass_f = f"ass='{_escape_for_filtergraph(ass_path)}'"
+    overlays = [o for o in (overlays or []) if o.get("image") and os.path.exists(o["image"])]
+
+    inputs = ["-i", background_path, "-i", audio_path]
+    if overlays:
+        bottom_center = f"(W-w)/2:H-h-{config.CHARACTER_MARGIN}"
+        steps, prev = [], "0:v"
+        for i, ov in enumerate(overlays):
+            idx = 2 + i  # inputs 0=bg, 1=audio, then one per overlay image
+            inputs += ["-i", ov["image"]]
+            ow = int(config.VIDEO_WIDTH * ov.get("width_frac", config.CHARACTER_WIDTH_FRAC))
+            pos = ov.get("pos", bottom_center)
+            steps.append(f"[{idx}:v]scale={ow}:-1[c{i}]")
+            enable = ""
+            if ov.get("start") is not None and ov.get("end") is not None:
+                enable = f":enable='between(t,{ov['start']},{ov['end']})'"
+            steps.append(f"[{prev}][c{i}]overlay={pos}{enable}[v{i}]")
+            prev = f"v{i}"
+        steps.append(f"[{prev}]{ass_f}[v]")
+        vmap = ["-filter_complex", ";".join(steps), "-map", "[v]"]
+    else:
+        vmap = ["-vf", ass_f, "-map", "0:v:0"]
+
+    def _build(encoder):
+        return [
+            "ffmpeg", "-y",
+            *inputs,
+            *vmap,
+            "-map", "1:a:0",
+            *config.vcodec_args(encoder),
+            "-c:a", "aac",
+            "-t", str(config.MAX_SECONDS),  # hard cap on short-form length
+            "-shortest",
+            out_path,
+        ]
+
+    log.info("Assembling final video (%s) -> %s", config.VIDEO_ENCODER, out_path)
+    ffmpeg_util.run_encode(_build, f"assembling '{out_path}'")
 
     if not os.path.exists(out_path) or os.path.getsize(out_path) == 0:
         raise RuntimeError(

@@ -1,6 +1,7 @@
 """
 Usage:
     python main.py --topic "economics" --count 3
+    python main.py --topic "hot dogs" --dialogue peter,stewie   # multi-character
 
 For the given topic, generates `count` finished short-form videos in output/.
 """
@@ -19,8 +20,26 @@ import tts_gen
 import captions
 import background
 import assemble
+import characters
+import catalog
+import memory
+import images
 
 log = logging.getLogger(__name__)
+
+
+def top_image_overlays(slug: str, duration: float, queries: list) -> list:
+    """Fetch a relevant stock image per query and return top-center overlay dicts
+    that change across the runtime (one time-window each). Empty list if none
+    could be fetched (missing keys / no results / offline)."""
+    prefix = os.path.join(config.WORK_DIR, f"{slug}_top")
+    paths = images.fetch_many(queries, prefix)
+    if not paths:
+        return []
+    pos = f"(W-w)/2:{config.IMAGE_MARGIN_TOP}"
+    windows = images.spread_windows(len(paths), duration)
+    return [{"image": p, "pos": pos, "width_frac": config.IMAGE_WIDTH_FRAC,
+             "start": s, "end": e} for p, (s, e) in zip(paths, windows)]
 
 
 def slugify(text: str) -> str:
@@ -35,7 +54,7 @@ def wav_duration(wav_path: str) -> float:
         return frames / float(rate)
 
 
-def build_one_video(topic: str, idea_title: str, script_text: str, idx: int):
+def build_one_video(topic: str, idea_title: str, script_text: str, idx: int, character: dict):
     slug = f"{idx:02d}-{slugify(idea_title)}"
     os.makedirs(config.WORK_DIR, exist_ok=True)
     os.makedirs(config.OUTPUT_DIR, exist_ok=True)
@@ -45,20 +64,73 @@ def build_one_video(topic: str, idea_title: str, script_text: str, idx: int):
     bg_path = os.path.join(config.WORK_DIR, f"{slug}_bg.mp4")
     out_path = os.path.join(config.OUTPUT_DIR, f"{slug}.mp4")
 
-    log.info("[%d] '%s' -> synthesizing audio...", idx, idea_title)
-    tts_gen.synthesize(script_text, wav_path)
+    log.info("[%d] '%s' -> synthesizing audio as %s...", idx, idea_title, character["name"])
+    tts_gen.synthesize(script_text, wav_path, character)
 
     duration = wav_duration(wav_path)
 
-    log.info("[%d] generating captions...", idx)
-    captions.generate_captions(wav_path, ass_path)
+    log.info("[%d] generating captions (whisper)...", idx)
+    captions.from_audio(wav_path, script_text, duration, ass_path)
 
     log.info("[%d] generating background (%.1fs)...", idx, duration)
     background.generate_background(duration, bg_path, seed=idx)
 
-    log.info("[%d] assembling final video...", idx)
-    assemble.assemble(bg_path, wav_path, ass_path, out_path)
+    log.info("[%d] choosing scene images...", idx)
+    keywords = script_gen.visual_keywords(topic, idea_title, script_text, config.IMAGE_COUNT) \
+        or [idea_title, topic]
+    tops = top_image_overlays(slug, duration, keywords)
 
+    log.info("[%d] assembling final video (%d scene image(s))...", idx, len(tops))
+    overlays = tops + [{"image": character.get("image")}]
+    assemble.assemble(bg_path, wav_path, ass_path, out_path, overlays=overlays)
+
+    fname = os.path.basename(out_path)
+    catalog.record(fname, topic)
+    memory.remember(topic, idea_title, script_text, character["name"], fname)
+    log.info("[%d] done -> %s", idx, out_path)
+    return out_path
+
+
+def build_dialogue_video(topic: str, idx: int, speakers: list):
+    slug = f"{idx:02d}-dialogue-{slugify(topic)}"
+    os.makedirs(config.WORK_DIR, exist_ok=True)
+    os.makedirs(config.OUTPUT_DIR, exist_ok=True)
+
+    wav_path = os.path.join(config.WORK_DIR, f"{slug}.wav")
+    ass_path = os.path.join(config.WORK_DIR, f"{slug}.ass")
+    bg_path = os.path.join(config.WORK_DIR, f"{slug}_bg.mp4")
+    out_path = os.path.join(config.OUTPUT_DIR, f"{slug}.mp4")
+
+    log.info("[%d] writing dialogue (%s)...", idx, ", ".join(speakers))
+    turns = script_gen.generate_dialogue(topic, speakers, config.MAX_SECONDS)
+
+    log.info("[%d] synthesizing %d lines...", idx, len(turns))
+    segments = tts_gen.synthesize_dialogue(turns, wav_path, characters.get)
+
+    duration = min(wav_duration(wav_path), config.MAX_SECONDS)
+
+    log.info("[%d] generating captions (whisper)...", idx)
+    # Whisper times the concatenated dialogue wav; the joined lines are the
+    # script backup for any mis-heard word.
+    full_script = " ".join(t["line"] for t in turns)
+    captions.from_audio(wav_path, full_script, duration, ass_path)
+
+    log.info("[%d] generating background (%.1fs)...", idx, duration)
+    background.generate_background(duration, bg_path, seed=idx)
+
+    log.info("[%d] choosing scene images...", idx)
+    keywords = script_gen.visual_keywords(topic, "a conversation", full_script, config.IMAGE_COUNT) \
+        or [topic]
+    tops = top_image_overlays(slug, duration, keywords)
+
+    log.info("[%d] assembling final video (%d scene image(s), speaker overlays)...", idx, len(tops))
+    overlays = tops + segments
+    assemble.assemble(bg_path, wav_path, ass_path, out_path, overlays=overlays)
+
+    fname = os.path.basename(out_path)
+    catalog.record(fname, topic)
+    body = "\n".join(f"**{t['speaker']}** ({t.get('tone', 'neutral')}): {t['line']}" for t in turns)
+    memory.remember(topic, f"Dialogue ({', '.join(speakers)})", body, ", ".join(speakers), fname)
     log.info("[%d] done -> %s", idx, out_path)
     return out_path
 
@@ -67,28 +139,45 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--topic", required=True, help='Broad topic, e.g. "economics"')
     parser.add_argument("--count", type=int, default=3, help="How many videos to generate")
+    parser.add_argument("--character", default=config.DEFAULT_CHARACTER,
+                        help="Which character narrates (see assets/characters.json)")
+    parser.add_argument("--dialogue", default=None,
+                        help='Comma-separated characters for a back-and-forth video, '
+                             'e.g. "peter,stewie"')
     args = parser.parse_args()
 
     logging_setup.configure_logging()
 
-    log.info("Brainstorming %d video ideas for topic: %s", args.count, args.topic)
-    try:
-        batch = script_gen.generate_batch(args.topic, args.count)
-    except Exception:
-        log.exception("Failed to generate scripts from Nemotron; aborting.")
-        sys.exit(1)
+    results, failures = [], []
 
-    results = []
-    failures = []
-    for i, item in enumerate(batch, start=1):
+    if args.dialogue:
+        speakers = [s.strip().lower() for s in args.dialogue.split(",") if s.strip()]
+        for name in speakers:  # validate up front
+            characters.get(name)
+        log.info("Dialogue mode: %s", ", ".join(speakers))
+        for i in range(1, args.count + 1):
+            try:
+                results.append(build_dialogue_video(args.topic, i, speakers))
+            except Exception:
+                log.exception("[%d] Failed to build dialogue video; skipping.", i)
+                failures.append(f"dialogue #{i}")
+    else:
+        character = characters.get(args.character)
+        log.info("Narrator: %s", character["name"])
+        log.info("Brainstorming %d video ideas for topic: %s", args.count, args.topic)
         try:
-            path = build_one_video(args.topic, item["title"], item["script"], i)
-            results.append(path)
+            batch = script_gen.generate_batch(args.topic, args.count)
         except Exception:
-            log.exception("[%d] Failed to build video for '%s'; skipping.", i, item["title"])
-            failures.append(item["title"])
+            log.exception("Failed to generate scripts; aborting.")
+            sys.exit(1)
+        for i, item in enumerate(batch, start=1):
+            try:
+                results.append(build_one_video(args.topic, item["title"], item["script"], i, character))
+            except Exception:
+                log.exception("[%d] Failed to build video for '%s'; skipping.", i, item["title"])
+                failures.append(item["title"])
 
-    log.info("All done. Generated %d/%d videos:", len(results), len(batch))
+    log.info("All done. Generated %d video(s):", len(results))
     for r in results:
         log.info(" - %s", r)
     if failures:

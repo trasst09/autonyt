@@ -1,15 +1,37 @@
 """
-Generates a free, license-safe looping background clip using ffmpeg's built-in
-video generators (no downloads, no stock footage licensing to worry about).
+Background clip for a video.
+
+Picks a random gameplay clip from config.BACKGROUND_DIR (e.g. Minecraft parkour
+clips), cuts a segment of the needed length, crops it to vertical 9:16, and
+strips its audio. If the folder is empty/missing we fall back to a procedural
+ffmpeg gradient so the pipeline still runs.
 """
 
+import glob
+import json
 import logging
+import os
+import random
 import shutil
 import subprocess
 
 import config
+import ffmpeg_util
 
 log = logging.getLogger(__name__)
+
+_VIDEO_EXTS = ("*.mp4", "*.mov", "*.webm", "*.mkv", "*.m4v")
+
+
+def _pick_clip(seed: int):
+    if not config.BACKGROUND_DIR or not os.path.isdir(config.BACKGROUND_DIR):
+        return None
+    clips = []
+    for ext in _VIDEO_EXTS:
+        clips.extend(glob.glob(os.path.join(config.BACKGROUND_DIR, ext)))
+    if not clips:
+        return None
+    return random.Random(seed).choice(sorted(clips))
 
 
 def _check_ffmpeg():
@@ -22,14 +44,61 @@ def _check_ffmpeg():
         )
 
 
-def generate_background(duration_seconds: float, out_path: str, seed: int = 0):
-    _check_ffmpeg()
+def _probe_duration(path: str):
+    """Source clip length in seconds, or None if ffprobe is unavailable."""
+    if shutil.which("ffprobe") is None:
+        return None
+    try:
+        out = subprocess.run(
+            ["ffprobe", "-v", "quiet", "-print_format", "json",
+             "-show_format", path],
+            capture_output=True, check=True,
+        ).stdout
+        return float(json.loads(out)["format"]["duration"])
+    except Exception:
+        return None
+
+
+def _cover_filter():
+    w, h = config.VIDEO_WIDTH, config.VIDEO_HEIGHT
+    # Scale to cover the 9:16 frame, then center-crop the overflow.
+    return (
+        f"scale={w}:{h}:force_original_aspect_ratio=increase,"
+        f"crop={w}:{h},setsar=1,fps={config.FPS}"
+    )
+
+
+def _from_gameplay(duration_seconds, out_path, seed, src):
+    src_dur = _probe_duration(src)
+
+    pre = []
+    if src_dur is not None and src_dur > duration_seconds:
+        # Start at a random point so each video looks different.
+        rng = random.Random(seed)
+        start = rng.uniform(0, src_dur - duration_seconds)
+        pre = ["-ss", f"{start:.3f}"]
+    else:
+        # Clip is shorter than we need (or unprobeable): loop it from the start.
+        # ponytail: loop-from-0 means short clips repeat the same opening;
+        # use a longer source clip if that bothers you.
+        pre = ["-stream_loop", "-1"]
+
+    def _build(encoder):
+        return [
+            "ffmpeg", "-y", *pre,
+            "-i", src,
+            "-t", f"{duration_seconds:.3f}",
+            "-an",
+            "-vf", _cover_filter(),
+            *config.vcodec_args(encoder),
+            out_path,
+        ]
+    log.info("Cutting %.1fs of gameplay from %s -> %s", duration_seconds, src, out_path)
+    ffmpeg_util.run_encode(_build, f"cutting gameplay background '{out_path}'")
+
+
+def _procedural(duration_seconds, out_path, seed):
     w, h, fps = config.VIDEO_WIDTH, config.VIDEO_HEIGHT, config.FPS
-
-    # Guard against a zero/near-zero duration (e.g. an empty script produced
-    # an empty wav) which would otherwise produce an unusable 0-frame video.
-    duration_seconds = max(duration_seconds, 0.5)
-
     filter_expr = (
         f"nullsrc=size={w}x{h}:duration={duration_seconds}:rate={fps},"
         f"geq="
@@ -37,23 +106,27 @@ def generate_background(duration_seconds: float, out_path: str, seed: int = 0):
         f"g='128+80*sin(2*PI*(Y/{h}+T/8+{seed*1.3}))':"
         f"b='128+80*sin(2*PI*((X+Y)/({w}+{h})+T/5+{seed*0.7}))'"
     )
+    def _build(encoder):
+        return [
+            "ffmpeg", "-y", "-f", "lavfi", "-i", filter_expr,
+            "-t", str(duration_seconds), *config.vcodec_args(encoder), out_path,
+        ]
+    log.info("No gameplay clip found; generating %.1fs procedural background -> %s",
+             duration_seconds, out_path)
+    ffmpeg_util.run_encode(_build, f"generating procedural background '{out_path}'")
 
-    cmd = [
-        "ffmpeg", "-y",
-        "-f", "lavfi",
-        "-i", filter_expr,
-        "-t", str(duration_seconds),
-        "-pix_fmt", "yuv420p",
-        out_path,
-    ]
-    log.info("Generating %.1fs background -> %s", duration_seconds, out_path)
-    result = subprocess.run(cmd, capture_output=True)
-    if result.returncode != 0:
-        raise RuntimeError(
-            f"ffmpeg failed generating background '{out_path}' (exit code "
-            f"{result.returncode}).\nstderr:\n"
-            f"{result.stderr.decode('utf-8', errors='replace')}"
-        )
+
+def generate_background(duration_seconds: float, out_path: str, seed: int = 0):
+    _check_ffmpeg()
+    # Guard against a zero/near-zero duration (empty script -> empty wav).
+    duration_seconds = max(duration_seconds, 0.5)
+
+    clip = _pick_clip(seed)
+    if clip:
+        log.info("Background clip: %s", clip)
+        _from_gameplay(duration_seconds, out_path, seed, clip)
+    else:
+        _procedural(duration_seconds, out_path, seed)
     return out_path
 
 

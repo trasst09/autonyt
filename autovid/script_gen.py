@@ -1,5 +1,5 @@
 """
-Calls Nemotron to:
+Calls the OpenAI chat model to:
   1. Brainstorm N distinct sub-angles for a broad topic
   2. Write a full short-form narration script for each angle
 
@@ -15,7 +15,6 @@ import json
 import logging
 import re
 
-from openai import OpenAI
 from tenacity import (
     retry,
     stop_after_attempt,
@@ -49,11 +48,7 @@ except Exception:  # pragma: no cover - defensive, openai should always import
 
 
 def get_client():
-    config.require_nemotron_key()
-    return OpenAI(
-        api_key=config.NEMOTRON_API_KEY,
-        base_url=config.NEMOTRON_BASE_URL,
-    )
+    return config.get_client()
 
 
 def _extract_json_array(text: str) -> str:
@@ -85,7 +80,7 @@ def _retry_llm_call():
 @_retry_llm_call()
 def _chat(client, prompt: str, temperature: float) -> str:
     resp = client.chat.completions.create(
-        model=config.NEMOTRON_MODEL,
+        model=config.CHAT_MODEL,
         messages=[{"role": "user", "content": prompt}],
         temperature=temperature,
     )
@@ -94,11 +89,11 @@ def _chat(client, prompt: str, temperature: float) -> str:
 
 def brainstorm_ideas(topic: str, count: int) -> list[str]:
     client = get_client()
-    prompt = f"""You are brainstorming short-form video ideas (45-90 seconds when narrated)
+    prompt = f"""You are brainstorming short-form video ideas (under 60 seconds when narrated)
 for the broad topic: "{topic}".
 
 Give me {count} distinct, specific sub-angles. Each should:
-- Be narrow enough to explain fully in under 90 seconds
+- Be narrow enough to explain fully in under 60 seconds
 - Have a hook-worthy title (curiosity gap, surprising claim, or concrete question)
 - Not overlap with the others
 
@@ -148,7 +143,7 @@ def _parse_ideas(raw: str):
 def write_script(topic: str, idea_title: str) -> str:
     client = get_client()
     prompt = f"""Write a spoken narration script for a short-form video (TikTok/Shorts style,
-45-90 seconds when read aloud, roughly 120-200 words).
+UNDER 60 seconds when read aloud -- roughly 110-150 words MAX).
 
 Broad topic: {topic}
 Specific angle: {idea_title}
@@ -161,6 +156,91 @@ Rules:
 """
     log.info("Writing script for idea: %r", idea_title)
     return _chat(client, prompt, temperature=0.8)
+
+
+def visual_keywords(topic: str, subject: str, script_text: str, n: int = 4) -> list[str]:
+    """Ask the model for `n` concrete, stock-photo-searchable image keywords that
+    illustrate the narration IN ORDER, so images can change through the video.
+    Best-effort: returns [] on any failure (caller falls back)."""
+    prompt = f"""Here is a short-form video narration about "{topic}" ({subject}).
+List {n} concrete image search keywords (1-3 words each) for stock photos that
+illustrate the narration IN ORDER as it's spoken. Each must be a real, filmable
+thing -- an object, place, animal, or scene -- NOT an abstract idea.
+
+NARRATION:
+{script_text}
+
+Respond ONLY with a JSON array of exactly {n} short strings, nothing else."""
+    try:
+        kws = _parse_ideas(_chat(get_client(), prompt, temperature=0.5))
+    except Exception:
+        log.exception("visual_keywords call failed; caller will fall back.")
+        return []
+    return kws[:n] if kws else []
+
+
+def generate_dialogue(topic: str, speakers: list[str], max_seconds: int = 60) -> list[dict]:
+    """Return a back-and-forth dialogue as [{"speaker": <name>, "line": ...}, ...],
+    using only the given speaker names, short enough to fit under max_seconds."""
+    client = get_client()
+    word_budget = int(max_seconds * 2.2)  # ~sped-up short-form pacing
+    names = ", ".join(speakers)
+    tones = "neutral, excited, angry, shouting, sarcastic, deadpan, smug, confused, nervous, sad, whisper"
+    prompt = f"""Write a funny, fast-paced back-and-forth dialogue between {names} about "{topic}",
+in the style of Family Guy cutaway banter.
+
+Rules:
+- UNDER {max_seconds} seconds total when read aloud -- {word_budget} words MAX across ALL lines combined.
+- Write NATURAL, FLOWING spoken lines -- complete thoughts (1-2 full sentences each),
+  not clipped one- or two-word fragments. It should sound like a real conversation
+  with momentum, not a choppy list.
+- Alternate speakers, in-character, energetic and a little chaotic.
+- Give EACH line a "tone" describing how it's delivered -- one of: {tones}.
+  Vary the tones so the delivery has emotional range.
+- Open with a hook, end on a punchline.
+- Use ONLY these exact lowercase speaker names: {speakers}
+- Output ONLY a JSON array of objects, nothing else. Example:
+[{{"speaker": "{speakers[0]}", "tone": "excited", "line": "..."}}, {{"speaker": "{speakers[1] if len(speakers) > 1 else speakers[0]}", "tone": "sarcastic", "line": "..."}}]
+"""
+    log.info("Writing dialogue for %r among %s", topic, speakers)
+    raw = _chat(client, prompt, temperature=0.9)
+    turns = _parse_turns(raw, speakers)
+    if turns is not None:
+        return turns
+
+    log.warning("Dialogue wasn't valid JSON, attempting repair. Raw: %.200s", raw)
+    repair = f"""Fix this into ONLY a valid JSON array of objects with keys "speaker"
+(one of {speakers}) and "line". No markdown, no commentary.
+
+TEXT TO FIX:
+{raw}
+"""
+    turns = _parse_turns(_chat(client, repair, temperature=0.0), speakers)
+    if turns is not None:
+        return turns
+    raise ValueError("Could not get a valid dialogue JSON from the model.")
+
+
+def _parse_turns(raw: str, speakers: list[str]):
+    candidate = _extract_json_array(raw)
+    try:
+        parsed = json.loads(candidate)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(parsed, list) or not parsed:
+        return None
+    allowed = set(speakers)
+    turns = []
+    for item in parsed:
+        if not isinstance(item, dict):
+            return None
+        speaker = str(item.get("speaker", "")).strip().lower()
+        line = str(item.get("line", "")).strip()
+        tone = str(item.get("tone", "neutral")).strip().lower() or "neutral"
+        if speaker not in allowed or not line:
+            return None
+        turns.append({"speaker": speaker, "line": line, "tone": tone})
+    return turns
 
 
 def generate_batch(topic: str, count: int) -> list[dict]:

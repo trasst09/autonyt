@@ -1,0 +1,315 @@
+# AutoVid Pipelines
+
+How the main processes work, end to end. Each section names the files involved, the
+inputs and outputs, and where the tunable knobs live (`config.py`).
+
+AutoVid turns a **topic** into finished vertical short-form videos in `output/`. The
+script step uses a hosted LLM (OpenRouter); everything else — voice, captions,
+background, assembly — runs locally and free.
+
+---
+
+## 0. The two entry points
+
+| Entry point | What it drives | Notes |
+|---|---|---|
+| **`main.py`** (CLI) | The full generation pipeline | `python main.py --topic "economics" --count 3 [--character peter \| --dialogue peter,stewie]` |
+| **`dashboard.py`** (web UI) | Two pages — **`/create`** (form + live per-video step tracker) and **`/`** Library (browse/tag/categorize past videos, topic memory) | `.\dashboard.ps1` → http://localhost:5000 |
+
+The dashboard never re-implements generation — it builds a `main.py` command and runs
+it as a subprocess ([dashboard.py:99](dashboard.py) `generate()`), streaming the log
+back to the browser. So the two modes always produce identical output.
+
+There are two generation modes, chosen by whether `--dialogue` is present:
+
+- **Single narrator** — one character reads an LLM-written script. `build_one_video()` ([main.py:40](main.py)).
+- **Dialogue** — 2+ characters trade lines, each in their own voice, with the on-screen
+  character switching to whoever is speaking. `build_dialogue_video()` ([main.py:69](main.py)).
+
+---
+
+## 1. Script generation (`script_gen.py`)
+
+**Input:** topic string (+ count, or speaker list). **Output:** narration text, or a list of dialogue turns.
+
+The only step that calls the network. Uses an OpenAI-compatible client pointed at
+OpenRouter ([config.py:90](config.py) `get_client()`); model set by `OPENAI_CHAT_MODEL`.
+
+**Single-narrator batch** — `generate_batch()`:
+1. `brainstorm_ideas(topic, count)` — asks the model for `count` distinct sub-angles as a
+   JSON array of hook-worthy titles.
+2. `write_script(topic, title)` — writes a ~110–150 word spoken script per idea (hook
+   first, punchy takeaway last).
+
+**Dialogue** — `generate_dialogue(topic, speakers, max_seconds)` returns
+`[{"speaker", "line", "tone"}, ...]`. Word budget is `max_seconds * 2.2` (short-form is
+sped up). Each line carries a **tone** (`excited`, `sarcastic`, `deadpan`, …) that later
+shapes delivery — see §2.
+
+**Robustness** (worth knowing because hosted LLMs are flaky):
+- All calls retry with exponential backoff on network/rate-limit/5xx errors
+  ([script_gen.py:70](script_gen.py) `_retry_llm_call`).
+- Models love wrapping JSON in markdown fences or commentary. `_extract_json_array()`
+  strips that; if parsing still fails, a **repair prompt** feeds the bad output back and
+  asks the model to fix it before giving up.
+- Dialogue turns are validated against the allowed speaker set — an unknown speaker name
+  fails the parse and triggers the repair path.
+
+**Knobs:** `CHAT_MODEL`, `OPENAI_BASE_URL`, `OPENROUTER_API_KEY` (required — set in `.env`).
+
+---
+
+## 2. Voice / TTS (`tts_gen.py`)
+
+**Input:** text + a character dict + optional tone. **Output:** a mono `.wav`.
+
+Two stages, both free:
+
+1. **edge-tts** (Microsoft's free online TTS, no key) speaks the text in the character's
+   `base_voice`, sped up by `TTS_RATE`. Tone maps to prosody deltas — rate/pitch/volume —
+   via `TONE_PROSODY` ([tts_gen.py:27](tts_gen.py)). Produces an mp3, converted to wav with ffmpeg.
+2. **RVC voice conversion** — if the character has an `rvc_model`, the timbre is converted
+   to that trained voice ([tts_gen.py:136](tts_gen.py) `_rvc_convert`). This is the heavy
+   part (pulls PyTorch; first use per model loads several seconds, then cached).
+
+**Graceful fallback is the key design point:** if a character has no RVC model, the model
+file is missing, or conversion fails, it keeps the base edge-tts voice and logs a warning
+rather than crashing ([tts_gen.py:141](tts_gen.py)). **This is why a new character works
+the moment you give it a `base_voice`, even before you have a trained `.pth`.**
+
+Finally silence is trimmed off both ends so concatenated dialogue lines flow
+([tts_gen.py:59](tts_gen.py)).
+
+**Dialogue** — `synthesize_dialogue()` synthesizes each turn separately, concatenates them
+into one wav, and returns **timed segments** `[{"speaker", "image", "start", "end"}]` so
+assembly knows which face to show when.
+
+**Knobs:** `BASE_TTS_VOICE`, `TTS_RATE`, `RVC_DEVICE` (`cuda:0` default — sub-second per line on
+a GPU; `tts_gen._resolve_device()` auto-falls back to CPU when CUDA is unavailable, so it's
+safe on GPU-less machines. `cpu:0` forces CPU but is much slower).
+
+---
+
+## 3. Captions (`captions.py`)
+
+**Input:** the script text + the audio time window(s). **Output:** a styled `.ass` subtitle file.
+
+Captions are built **directly from the script text** — the exact words that were
+synthesized — so they can never mis-hear the voice (no transcription, no model to download or
+run). `_distribute()` spreads a run of text across a known time window, giving each word a
+slice proportional to its length (a cheap proxy for how long it takes to say); `write_ass()`
+emits one `Dialogue:` event per word, big and bold (style in `ASS_HEADER`).
+
+- **Single narration** — `from_script(script_text, duration, ass_path)` spreads the whole
+  script across `[0, duration]`.
+- **Dialogue** — `from_segments()` captions each turn's line within that turn's `[start, end]`
+  window (the timing `tts_gen.synthesize_dialogue` already measured per line), so captions
+  track the speaker switches.
+
+Timing is an approximation (proportional, not forced-aligned), but the **words are always
+exactly right**. No knobs; nothing to install.
+
+---
+
+## 4. Background (`background.py`)
+
+**Input:** a duration. **Output:** a silent, vertical 9:16 `.mp4` clip of that length.
+
+Picks a random gameplay clip from `BACKGROUND_DIR` (seeded by video index so each video in
+a batch differs), cuts a segment of the needed length starting at a random offset, scales+
+center-crops it to 1080×1920, and strips audio ([background.py:71](background.py)).
+
+If the folder is empty/missing, it falls back to a **procedural ffmpeg gradient** so the
+pipeline still runs with zero assets ([background.py:100](background.py)).
+
+**Knobs:** `BACKGROUND_DIR` (drop more `.mp4`s in for variety), `VIDEO_WIDTH/HEIGHT`, `FPS`.
+
+---
+
+## 5. Assembly (`assemble.py`)
+
+**Input:** background + narration wav + `.ass` captions + character overlays.
+**Output:** the final `output/NN-slug.mp4`.
+
+One ffmpeg call layers: background → character PNG overlay(s) → burned-in captions →
+narration audio. The character is scaled to `CHARACTER_WIDTH_FRAC` of the frame and pinned
+bottom-center.
+
+- **Single narrator:** one overlay, always visible.
+- **Dialogue:** one overlay per speaker, each gated to its time window with
+  `enable='between(t,start,end)'` — so the on-screen face switches to the current speaker
+  ([assemble.py:62](assemble.py)).
+
+Overlays whose image file doesn't exist are silently dropped ([assemble.py:55](assemble.py)),
+so a missing PNG won't crash the render — you just get no face. Output is hard-capped at
+`MAX_SECONDS`. Encoding uses libx264 by default, with optional NVENC that auto-falls back to
+CPU if the GPU path fails ([config.py:62](config.py), `ffmpeg_util.run_encode`).
+
+**Knobs:** `CHARACTER_WIDTH_FRAC`, `CHARACTER_MARGIN`, `VIDEO_ENCODER`, `MAX_SECONDS`.
+
+---
+
+## 6. Character creation
+
+A character is one entry in **`assets/characters.json`** plus its asset files. That's the
+whole model — no code changes needed to add one.
+
+### Anatomy of a character
+
+```json
+"trump": {
+  "image": "assets/characterPNG/donaldtrump.png",  // shown on screen (PNG, ideally transparent)
+  "base_voice": "en-US-GuyNeural",                  // edge-tts voice it speaks in
+  "rvc_model": "assets/trump.pth",                  // OPTIONAL trained voice
+  "rvc_index": "assets/trump.index",                // OPTIONAL, pairs with the .pth
+  "pitch": 0                                         // RVC pitch shift in semitones
+}
+```
+
+- **`image`** and **`base_voice`** are the only truly required fields. With just these, the
+  character speaks in the base edge-tts voice (see §2 fallback).
+- **`rvc_model` + `rvc_index`** upgrade it to a trained timbre. Omit them and the character
+  still works — it just sounds like the base voice until you add them.
+- `characters.py` loads and caches this file; `get(name)` raises a clear error listing known
+  characters if you reference a missing one ([characters.py:27](characters.py)).
+
+### Two ways to create one
+
+**A. Dashboard form** (`+ New character`, no RVC) — for a quick character on a stock voice.
+`POST /character` ([dashboard.py](dashboard.py) `add_character()`):
+1. Validates: name is a single alphanumeric word, unused; `base_voice` non-empty; a PNG is uploaded.
+2. Saves the image to `assets/characterPNG/<name>.<ext>`.
+3. Calls `characters.add(name, base_voice, image, pitch)`, which appends the entry to
+   `characters.json` ([characters.py:42](characters.py)) — **no RVC**, so it speaks in the
+   base voice.
+
+This is the intended flow for "give me a character that talks with voice X and looks like
+this picture." To later give it a trained voice, drop in a `.pth`/`.index` and add those two
+keys to its JSON entry.
+
+**B. Adding a full RVC voice** (what the Kirk / Trump / Meg models are) — the timbre models
+ship as HuggingFace zips containing a `.pth` and an `.index`. The steps:
+1. Download and unzip the model.
+2. Copy the `.pth` and `.index` into `assets/` with clean names (e.g. `trump.pth`, `trump.index`).
+3. Place the character's PNG in `assets/characterPNG/`.
+4. Add the full entry (all five keys) to `characters.json`.
+5. Restart the dashboard — **the character list is cached at startup** ([characters.py:19](characters.py)),
+   so new entries only appear after a restart.
+
+**Base-voice guidance:** RVC converts *timbre*, but edge-tts still speaks first, so pick a
+base voice of the right gender/accent (male US → `en-US-GuyNeural`, female US →
+`en-US-AriaNeural`, British → `en-GB-RyanNeural`). If a converted voice sounds off, adjust
+`base_voice` or nudge `pitch`. First generation with a new model is slow (loads once, then
+cached per process).
+
+### Gaps / where this could improve
+
+- The dashboard form only creates **base-voice** characters — it can't ingest an RVC zip.
+  Adding an RVC voice is still a manual file-drop + JSON edit + restart.
+- There's **no edit or delete** in the UI — changing a voice or removing a character means
+  editing `characters.json` by hand.
+- New characters require a **restart** to show up (cache isn't invalidated on write for the
+  running server; `characters.add()` does update the in-process cache, but the dashboard
+  process that shelled out is separate).
+
+---
+
+## 7. Organization: topics, categories & the topics-done log
+
+Two complementary layers, both stored as sidecars in `output/` — the `.mp4` files are never
+renamed or touched. Managed by **`catalog.py`** (topic) and the tag helpers in
+`dashboard.py` (tags).
+
+### Topic / category (the primary organizer) — `catalog.py`
+
+Every video belongs to one **topic** (= the `--topic` it was generated for), which is the
+"broader category" that groups videos into sets — economics, mathematics, medieval history…
+
+- **`output/categories.json`** maps `filename → topic`. Written **automatically at generation
+  time**: `main.py` calls `catalog.record()` as each video finishes ([main.py:65](main.py),
+  [main.py:96](main.py)), so every new video is filed under its topic with no manual step.
+- Topics are normalized (`catalog.norm()` — trimmed, whitespace-collapsed, lowercased) so
+  "Medieval History" and "medieval  history" are the same set.
+- The dashboard **groups the video grid into per-topic sections** (`_group_by_category`),
+  Uncategorized last. You can re-file any video via its topic input → `POST /category
+  {file, category}` → `catalog.set_category()`. Re-filing does *not* stamp the done-log
+  (it isn't a new run).
+
+### Topics-done log — `output/topics_log.json`
+
+A persistent record of `topic → last-generated datetime`, stamped by `catalog.record()` on
+every generation. Because it's separate from `categories.json`, **it survives deleting the
+videos** — so it answers "which topics have I already covered?" even after cleanup. The
+dashboard's **"Topics done"** panel unions this log with the topics currently in use and
+shows, per topic, the live video count + last-generated date; clicking one filters to that
+set ([dashboard.py](dashboard.py) `_topics_done`).
+
+### Per-topic memory — `memory.py` → `output/memory/<slug>.md`
+
+Each topic also gets a **markdown memory file** — a shared, human-readable record of everything
+made under that topic: per video, the date, angle/title, character(s), source file, and the
+**full script or dialogue text**. `main.py` calls `memory.remember()` as each video finishes
+([main.py:66](main.py), [main.py:99](main.py)), so the memory grows automatically.
+
+- The top of each file is a **free notes area you can edit**; entries are only ever *appended*
+  below a marker line, so hand-written notes are never overwritten ([memory.py:38](memory.py)).
+- The dashboard links each topic section to `GET /memory/<topic>`, which serves the raw markdown.
+- Purpose: a running memory of covered angles (and a ready context blob to feed back into
+  `script_gen`'s brainstorm so future videos in a topic don't repeat earlier ones — not wired
+  in yet, but that's the intended next use).
+
+### Tags (secondary, free-form) — `output/tags.json`
+
+Cross-cutting labels orthogonal to topic (e.g. "funny", "reup"), `filename → [tags]`. Set via
+`POST /tags {file, tags[]}` (lowercased, de-duped; empty clears). Shown as chips + a per-card
+input.
+
+**Gaps:** no rename/merge of a topic or tag across all videos; existing pre-feature videos
+start Uncategorized until you assign them (only videos made *after* this change auto-file);
+the dashboard must be restarted to reflect changes made by a separate `main.py` CLI run.
+
+---
+
+## 8. Job runner & live progress (dashboard)
+
+Generation is **one job at a time** (`JOB` dict + lock, [dashboard.py:29](dashboard.py)) —
+generation is sequential and CPU-bound, so there's no queue.
+
+- `POST /generate` validates the form, builds the `main.py` command, and runs it in a
+  background thread. A second request while one is running returns `409`.
+- The thread streams stdout, keeping only our own pipeline log lines (filtered by `_KEEP`)
+  and dropping RVC/fairseq/httpx noise.
+- The browser polls `GET /status`, which returns a **structured per-video progress model**:
+  `generate()` stashes the request (`count`, `mode`, `topic`) in `JOB["meta"]`, and
+  `_parse_progress()` scans the log for each `[i]` line to compute how far each video has
+  advanced through the five steps (Script → Voice → Captions → Background → Assemble). The
+  Create page renders one step-tracker row per requested video, so a batch of 4 shows all
+  four progressing in parallel-looking rows (they actually run sequentially).
+- The Create page shows a "✓ Done → Library" link on success (no auto-reload); the Library
+  page is a separate route, so finishing a job never triggers a reload loop.
+
+**Gotcha:** `JOB` is in-process memory. Edits to `dashboard.py` (and new characters) require
+**restarting the server** to take effect — Flask serves the page template and character list
+from the loaded process.
+
+---
+
+## Data flow at a glance
+
+```
+topic ──> script_gen (LLM) ──> text / dialogue turns
+                                      │
+                                      ▼
+                              tts_gen (edge-tts ─▶ RVC) ──> narration.wav ──┐
+                                      │                                      │
+                                      ├──> captions (whisper) ──> .ass ──────┤
+                                      │                                      │
+              video index ──> background (gameplay/gradient) ──> bg.mp4 ─────┤
+                                                                             ▼
+                              character image(s) ──────────────────> assemble (ffmpeg)
+                                                                             │
+                                                                             ▼
+                                                                   output/NN-slug.mp4
+```
+
+Intermediate artifacts land in `work/`; finished videos in `output/`.
