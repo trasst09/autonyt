@@ -28,6 +28,7 @@ import config
 import characters
 import catalog
 import memory
+import images
 
 _TAGS_PATH = os.path.join(config.OUTPUT_DIR, "tags.json")
 _CHAR_IMG_DIR = "assets/characterPNG"
@@ -58,15 +59,19 @@ _LOCK = threading.Lock()
 
 # Pipeline steps, in order. Each maps to a substring the pipeline logs per video
 # (see main.py); the parser advances a video to the furthest step it has logged.
-STEPS = ["Script", "Voice", "Captions", "Background", "Assemble"]
+STEPS = ["Script", "Voice", "Captions", "Background", "Images", "Assemble"]
+# Order matters: checked top-down, first match wins. "assembling" is above
+# "choosing scene images" because the assemble log also mentions scene images.
 _STEP_KEYS = [
-    ("done ->", 6),
-    ("assembling", 5),
+    ("done ->", 7),
+    ("assembling", 6),
+    ("choosing scene images", 5),
     ("generating background", 4),
     ("generating captions", 3),
     ("synthesizing", 2),
     ("writing dialogue", 1),
 ]
+_DONE_STEP = 7
 
 # Keep only our own pipeline log lines (and warnings/errors) in the progress
 # feed -- everything else is RVC/fairseq/httpx noise.
@@ -172,14 +177,15 @@ def _parse_progress():
 
     count = meta.get("count") or (max(per) if per else 0)
     topic = meta.get("topic", "")
+    describe = meta.get("describe", "")
     videos = []
     for i in range(1, count + 1):
         e = per.get(i, {"step": 0, "title": None})
-        videos.append({"idx": i, "step": e["step"], "done": e["step"] >= 6,
-                       "title": e["title"] or (topic and topic.title()) or f"Video {i}"})
+        videos.append({"idx": i, "step": e["step"], "done": e["step"] >= _DONE_STEP,
+                       "title": e["title"] or describe or (topic and topic.title()) or f"Video {i}"})
     started = any(v["step"] > 0 for v in videos)
     return {"steps": STEPS, "count": count, "mode": mode, "topic": topic,
-            "who": meta.get("who", ""), "videos": videos,
+            "describe": describe, "who": meta.get("who", ""), "videos": videos,
             "scripting": bool(JOB["running"] and mode == "single" and not started)}
 
 
@@ -195,11 +201,20 @@ def index():
 
 @app.route("/create")
 def create():
+    img_sources = images.source_names()
+    # Known topics = built-in presets plus every topic ever generated, so newly
+    # created topics show up as suggestions next time. You can still type a new one.
+    topics = sorted({catalog.norm(t) for t in config.TOPICS} | set(catalog.topics_log()))
     return render_template_string(CREATE_PAGE, active="create",
                                   video_count=len(_list_videos()),
                                   characters=characters.names(),
                                   default_char=config.DEFAULT_CHARACTER,
-                                  max_seconds=config.MAX_SECONDS)
+                                  topics=topics,
+                                  min_seconds=config.MIN_SECONDS,
+                                  max_seconds=config.MAX_SECONDS,
+                                  done_step=_DONE_STEP,
+                                  image_count=config.IMAGE_COUNT,
+                                  img_sources=img_sources)
 
 
 @app.route("/video/<path:name>")
@@ -221,13 +236,17 @@ def generate():
     data = request.get_json(force=True)
     topic = (data.get("topic") or "").strip()
     if not topic:
-        return {"error": "Topic is required."}, 400
+        return {"error": "Pick a topic or type a new one."}, 400
+    describe = (data.get("describe") or "").strip()
+    if not describe:
+        return {"error": "Describe the video you want to make."}, 400
     try:
         count = max(1, min(10, int(data.get("count", 1))))
     except (TypeError, ValueError):
         return {"error": "Count must be a number."}, 400
 
-    cmd = [sys.executable, "main.py", "--topic", topic, "--count", str(count)]
+    cmd = [sys.executable, "main.py", "--topic", topic, "--describe", describe,
+           "--count", str(count)]
     mode = data.get("mode")
     known = set(characters.names())
     if mode == "dialogue":
@@ -244,7 +263,8 @@ def generate():
         cmd += ["--character", char]
         who = char
 
-    JOB["meta"] = {"count": count, "mode": mode, "topic": topic, "who": who}
+    JOB["meta"] = {"count": count, "mode": mode, "topic": topic,
+                   "describe": describe, "who": who}
     threading.Thread(target=_run_job, args=(cmd,), daemon=True).start()
     return {"ok": True}
 
@@ -428,12 +448,22 @@ CREATE_PAGE = _HEAD + """
 <main class="create-wrap">
   <div class="card2">
     <h2>Create videos</h2>
+    <label>Describe the video</label>
+    <input type="text" id="describe"
+           placeholder="what it's about — for dialogue, also how they interact (e.g. 'peter leads, the others support')">
     <div class="row">
-      <div class="f"><label>Topic</label>
-        <input type="text" id="topic" placeholder="e.g. medieval siege weapons"></div>
+      <div class="f"><label>Topic <span style="color:var(--mut);font-weight:400">(pick one or type a new one)</span></label>
+        <input type="text" id="topic" list="topiclist" placeholder="e.g. economics — or a new topic">
+        <datalist id="topiclist">
+          {% for t in topics %}<option value="{{t}}">{% endfor %}
+        </datalist></div>
       <div class="f narrow"><label>How many</label>
         <input type="number" id="count" value="1" min="1" max="10"></div>
     </div>
+    <p class="s" style="color:var(--mut);margin-top:8px;line-height:1.7">
+      Each video runs {{min_seconds}}–{{max_seconds}}s · voices via RVC · captions from Whisper (script-corrected)<br>
+      {% if img_sources %}🖼️ Scene images: on — up to {{image_count}} per video via {{ img_sources|join(' + ') }}{% else %}🖼️ Scene images: off — add a Pexels/Pixabay key to <code>.env</code> to enable{% endif %}
+    </p>
     <label>Mode</label>
     <div class="modes">
       <button id="m-single" class="active" onclick="setMode('single')">Single narrator</button>
@@ -494,7 +524,7 @@ function setMode(m){ mode=m;
 }
 function esc(s){ return (s||'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
 function stepCls(s, step, running){
-  if(step>=6 || s<step) return 'done';
+  if(step>={{done_step}} || s<step) return 'done';
   if(s===step) return running ? 'active' : 'done';
   return '';
 }
@@ -509,7 +539,7 @@ function vpill(v, running, rc){
 function renderProgress(j){
   const banner=document.getElementById('pbanner');
   const done=j.videos.filter(v=>v.done).length;
-  if(j.scripting){ banner.innerHTML='<span class="spin"></span> Writing scripts for “'+esc(j.topic)+'”…'; }
+  if(j.scripting){ banner.innerHTML='<span class="spin"></span> Writing scripts for “'+esc(j.describe||j.topic)+'”…'; }
   else if(j.running){ banner.innerHTML='<span class="spin"></span> Generating '+j.videos.length+
       ' video(s) · '+done+' done'+(j.who?' · '+esc(j.who):''); }
   else { banner.textContent = done+' of '+j.videos.length+' finished'; }
@@ -526,7 +556,9 @@ function renderProgress(j){
 async function generate(){
   const err=document.getElementById('err'); err.textContent='';
   document.getElementById('done-msg').style.display='none';
-  const body={ topic:document.getElementById('topic').value, count:document.getElementById('count').value, mode };
+  const body={ topic:document.getElementById('topic').value,
+    describe:document.getElementById('describe').value,
+    count:document.getElementById('count').value, mode };
   if(mode=='single'){ body.character=document.getElementById('character').value; }
   else { body.speakers=[...document.querySelectorAll('.spk:checked')].map(x=>x.value); }
   const r=await fetch('/generate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});

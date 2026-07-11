@@ -54,7 +54,7 @@ def wav_duration(wav_path: str) -> float:
         return frames / float(rate)
 
 
-def build_one_video(topic: str, idea_title: str, script_text: str, idx: int, character: dict):
+def build_one_video(topic: str, describe: str, idea_title: str, script_text: str, idx: int, character: dict):
     slug = f"{idx:02d}-{slugify(idea_title)}"
     os.makedirs(config.WORK_DIR, exist_ok=True)
     os.makedirs(config.OUTPUT_DIR, exist_ok=True)
@@ -76,8 +76,8 @@ def build_one_video(topic: str, idea_title: str, script_text: str, idx: int, cha
     background.generate_background(duration, bg_path, seed=idx)
 
     log.info("[%d] choosing scene images...", idx)
-    keywords = script_gen.visual_keywords(topic, idea_title, script_text, config.IMAGE_COUNT) \
-        or [idea_title, topic]
+    keywords = script_gen.visual_keywords(describe, idea_title, script_text, config.IMAGE_COUNT) \
+        or [idea_title, describe]
     tops = top_image_overlays(slug, duration, keywords)
 
     log.info("[%d] assembling final video (%d scene image(s))...", idx, len(tops))
@@ -91,8 +91,8 @@ def build_one_video(topic: str, idea_title: str, script_text: str, idx: int, cha
     return out_path
 
 
-def build_dialogue_video(topic: str, idx: int, speakers: list):
-    slug = f"{idx:02d}-dialogue-{slugify(topic)}"
+def build_dialogue_video(topic: str, describe: str, idx: int, speakers: list):
+    slug = f"{idx:02d}-dialogue-{slugify(describe)}"
     os.makedirs(config.WORK_DIR, exist_ok=True)
     os.makedirs(config.OUTPUT_DIR, exist_ok=True)
 
@@ -102,7 +102,7 @@ def build_dialogue_video(topic: str, idx: int, speakers: list):
     out_path = os.path.join(config.OUTPUT_DIR, f"{slug}.mp4")
 
     log.info("[%d] writing dialogue (%s)...", idx, ", ".join(speakers))
-    turns = script_gen.generate_dialogue(topic, speakers, config.MAX_SECONDS)
+    turns = script_gen.generate_dialogue(describe, speakers, config.MAX_SECONDS)
 
     log.info("[%d] synthesizing %d lines...", idx, len(turns))
     segments = tts_gen.synthesize_dialogue(turns, wav_path, characters.get)
@@ -119,8 +119,8 @@ def build_dialogue_video(topic: str, idx: int, speakers: list):
     background.generate_background(duration, bg_path, seed=idx)
 
     log.info("[%d] choosing scene images...", idx)
-    keywords = script_gen.visual_keywords(topic, "a conversation", full_script, config.IMAGE_COUNT) \
-        or [topic]
+    keywords = script_gen.visual_keywords(describe, "a conversation", full_script, config.IMAGE_COUNT) \
+        or [describe]
     tops = top_image_overlays(slug, duration, keywords)
 
     log.info("[%d] assembling final video (%d scene image(s), speaker overlays)...", idx, len(tops))
@@ -137,7 +137,15 @@ def build_dialogue_video(topic: str, idx: int, speakers: list):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--topic", required=True, help='Broad topic, e.g. "economics"')
+    parser.add_argument("--topic", required=True, metavar="TOPIC",
+                        help="Topic category to file the video under. Presets: "
+                             + ", ".join(config.TOPICS)
+                             + " -- or pass any new topic to create it.")
+    parser.add_argument("--describe", default=None,
+                        help='Describe the video you want (free text), e.g. '
+                             '"why medieval siege weapons worked". For dialogue you '
+                             'can also say how the characters interact, e.g. "peter '
+                             'leads and the others chime in". Defaults to the topic.')
     parser.add_argument("--count", type=int, default=3, help="How many videos to generate")
     parser.add_argument("--character", default=config.DEFAULT_CHARACTER,
                         help="Which character narrates (see assets/characters.json)")
@@ -148,31 +156,34 @@ def main():
 
     logging_setup.configure_logging()
 
+    # Free-text description drives the script; topic is just the category.
+    describe = (args.describe or "").strip() or args.topic
+
     results, failures = [], []
 
     if args.dialogue:
         speakers = [s.strip().lower() for s in args.dialogue.split(",") if s.strip()]
         for name in speakers:  # validate up front
             characters.get(name)
-        log.info("Dialogue mode: %s", ", ".join(speakers))
+        log.info("Dialogue mode: %s (topic: %s)", ", ".join(speakers), args.topic)
         for i in range(1, args.count + 1):
             try:
-                results.append(build_dialogue_video(args.topic, i, speakers))
+                results.append(build_dialogue_video(args.topic, describe, i, speakers))
             except Exception:
                 log.exception("[%d] Failed to build dialogue video; skipping.", i)
                 failures.append(f"dialogue #{i}")
     else:
         character = characters.get(args.character)
         log.info("Narrator: %s", character["name"])
-        log.info("Brainstorming %d video ideas for topic: %s", args.count, args.topic)
+        log.info("Brainstorming %d video ideas (topic: %s) for: %s", args.count, args.topic, describe)
         try:
-            batch = script_gen.generate_batch(args.topic, args.count)
+            batch = script_gen.generate_batch(describe, args.count)
         except Exception:
             log.exception("Failed to generate scripts; aborting.")
             sys.exit(1)
         for i, item in enumerate(batch, start=1):
             try:
-                results.append(build_one_video(args.topic, item["title"], item["script"], i, character))
+                results.append(build_one_video(args.topic, describe, item["title"], item["script"], i, character))
             except Exception:
                 log.exception("[%d] Failed to build video for '%s'; skipping.", i, item["title"])
                 failures.append(item["title"])

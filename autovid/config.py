@@ -55,9 +55,18 @@ CHARACTER_MARGIN = int(os.environ.get("CHARACTER_MARGIN", "80"))
 VIDEO_WIDTH = 1080
 VIDEO_HEIGHT = 1920
 FPS = 30
-# Hard cap on final video length (short-form). Scripts target under this, and
-# assembly truncates anything longer as a safety net.
+# Ideal short-form length window (seconds): scripts aim to land between these,
+# and assembly hard-caps anything longer than MAX_SECONDS as a safety net.
+MIN_SECONDS = int(os.environ.get("MIN_SECONDS", "30"))
 MAX_SECONDS = int(os.environ.get("MAX_SECONDS", "60"))
+
+# Preset topic categories -- the dashboard shows these as a dropdown and the CLI
+# restricts --topic to them. The free-text "describe" is separate (the video's
+# actual subject); topic is just the category a video is filed under.
+TOPICS = [t.strip() for t in os.environ.get(
+    "TOPICS",
+    "economics,history,science,technology,psychology,health,nature,space,sports,pop culture"
+).split(",") if t.strip()]
 
 # Video encoder. "libx264" is CPU (default, always works). "h264_nvenc" uses the
 # GPU -- but this ffmpeg build needs Nvidia driver >= 610 for it (you're on
@@ -86,6 +95,11 @@ IMAGE_MARGIN_TOP = int(os.environ.get("IMAGE_MARGIN_TOP", "120"))
 # script step picks this many visual keywords; each image shows for its slice of
 # the runtime. 1 = the old single-image behaviour.
 IMAGE_COUNT = int(os.environ.get("IMAGE_COUNT", "4"))
+# Image sources to try, in priority order. "wikipedia" needs no key (lead image
+# of the best-matching article); "pexels"/"pixabay" need keys above. Reorder or
+# trim via the IMAGE_SOURCES env var, e.g. "wikipedia,pexels".
+IMAGE_SOURCES = [s.strip().lower() for s in os.environ.get(
+    "IMAGE_SOURCES", "pexels,pixabay,wikipedia").split(",") if s.strip()]
 # Cross-run call ticker (keeps us under the free-tier rate limits; see ratelimit.py).
 API_USAGE_FILE = os.environ.get("API_USAGE_FILE", ".api_usage.json")
 

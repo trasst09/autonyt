@@ -1,11 +1,14 @@
 """
-Fetch a relevant stock image for a video from Pexels and/or Pixabay.
+Fetch a relevant image for a video from a configurable list of sources
+(config.IMAGE_SOURCES, default "pexels,pixabay,wikipedia"):
 
-Both are free with an API key (see .env.example). We try Pexels first, then
-Pixabay, and try each query term in turn (e.g. the specific idea title, then
-the broad topic) until one returns a hit. Everything here is best-effort: any
-missing key / no result / network error just returns None and the pipeline
-builds the video without a top image.
+  - pexels / pixabay: free stock photos, need an API key (see .env.example).
+  - wikipedia: the lead image of the best-matching Wikipedia article, no key --
+    great for named people/places/things, and works with zero API keys.
+
+We try the sources in order, and each query term in turn, until one returns a
+hit. Everything here is best-effort: a missing key / no result / network error
+just moves on, and if nothing hits the pipeline builds the video without images.
 """
 
 import logging
@@ -69,22 +72,66 @@ def _search_pixabay(query: str):
     return _pixabay_pick(_get_json(url, {}))
 
 
+def _wikipedia_pick(data: dict):
+    """Lead image of the top-ranked page in a MediaWiki search response, or None.
+    Prefers the rasterized thumbnail (always a PNG/JPG) over the original, which
+    can be an SVG that ffmpeg can't read."""
+    pages = list(((data.get("query") or {}).get("pages") or {}).values())
+    pages.sort(key=lambda p: p.get("index", 999))  # search rank
+    for page in pages:
+        src = (page.get("thumbnail") or {}).get("source") \
+            or (page.get("original") or {}).get("source")
+        if src:
+            return src
+    return None
+
+
+def _search_wikipedia(query: str):
+    # generator=search finds the best-matching article; pageimages returns its
+    # lead image. No API key. namespace 0 = articles only (skip talk/category).
+    q = urllib.parse.quote(query)
+    url = ("https://en.wikipedia.org/w/api.php?action=query&format=json"
+           f"&generator=search&gsrsearch={q}&gsrlimit=3&gsrnamespace=0"
+           "&prop=pageimages&piprop=original|thumbnail&pithumbsize=1000")
+    return _wikipedia_pick(_get_json(url, {}))
+
+
+# name -> (search fn, is-available predicate). Keyless sources are always on.
+_PROVIDERS = {
+    "pexels": (_search_pexels, lambda: bool(config.PEXELS_API_KEY)),
+    "pixabay": (_search_pixabay, lambda: bool(config.PIXABAY_API_KEY)),
+    "wikipedia": (_search_wikipedia, lambda: True),
+}
+
+
+def _active_sources():
+    """Sources from config.IMAGE_SOURCES (in order) that are usable right now."""
+    out = []
+    for name in config.IMAGE_SOURCES:
+        entry = _PROVIDERS.get(name)
+        if entry and entry[1]():
+            out.append((name, entry[0]))
+    return out
+
+
+def source_names():
+    """Human-readable names of the currently-usable image sources, in order.
+    Used by the dashboard to show what's on."""
+    return [name.capitalize() for name, _ in _active_sources()]
+
+
 def _find_url(queries):
-    """Try each provider (that has a key) and each query; first hit wins."""
-    providers = []
-    if config.PEXELS_API_KEY:
-        providers.append(("pexels", _search_pexels))
-    if config.PIXABAY_API_KEY:
-        providers.append(("pixabay", _search_pixabay))
-    if not providers:
-        log.info("No PEXELS_API_KEY or PIXABAY_API_KEY set; skipping top image.")
+    """Try each active source (in config order) and each query; first hit wins."""
+    sources = _active_sources()
+    if not sources:
+        log.info("No image sources available (check IMAGE_SOURCES / API keys); skipping.")
         return None
 
     for query in queries:
         if not query:
             continue
-        for name, search in providers:
-            if not ratelimit.allow(name):  # over the free-tier limit -- skip
+        for name, search in sources:
+            if not ratelimit.allow(name):  # over the rate limit -- skip
                 continue
             try:
                 url = search(query)
@@ -132,14 +179,27 @@ def fetch(queries, out_path: str):
         return None
     try:
         os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
-        with _open(url) as resp, open(out_path, "wb") as f:
-            f.write(resp.read())
+        with _open(url) as resp:
+            data = resp.read()
     except Exception as e:
         log.warning("Failed to download image %s: %s", url, e)
         return None
-    if not os.path.exists(out_path) or os.path.getsize(out_path) == 0:
+    if not data or not _looks_like_raster(data):
+        # SVG / HTML error page / empty -> ffmpeg can't overlay it and a bad
+        # input would fail the whole assemble, so skip rather than use it.
+        log.warning("Skipping non-raster image from %s", url)
         return None
+    with open(out_path, "wb") as f:
+        f.write(data)
     return out_path
+
+
+def _looks_like_raster(data: bytes) -> bool:
+    """True unless the bytes look like SVG/XML/HTML (text) rather than a raster
+    image. ffmpeg reads JPEG/PNG/WebP/GIF fine; it can't read SVG here."""
+    head = data[:512].lstrip().lower()
+    return not (head.startswith(b"<?xml") or head.startswith(b"<svg")
+                or head.startswith(b"<!doctype") or head.startswith(b"<html"))
 
 
 if __name__ == "__main__":
@@ -150,6 +210,16 @@ if __name__ == "__main__":
     assert _pixabay_pick({"hits": [{"largeImageURL": "L", "webformatURL": "W"}]}) == "L"
     assert _pixabay_pick({"hits": [{"webformatURL": "W"}]}) == "W"
     assert _pixabay_pick({"hits": []}) is None
+    # Wikipedia: prefer thumbnail, fall back to original, respect search rank.
+    assert _wikipedia_pick({"query": {"pages": {
+        "5": {"index": 2, "original": {"source": "O2"}},
+        "9": {"index": 1, "thumbnail": {"source": "T1"}}}}}) == "T1"
+    assert _wikipedia_pick({"query": {"pages": {
+        "5": {"index": 1, "original": {"source": "O"}}}}}) == "O"
+    assert _wikipedia_pick({"query": {"pages": {}}}) is None
+    assert _looks_like_raster(b"\xff\xd8\xff jpeg bytes") is True
+    assert _looks_like_raster(b"<?xml version='1.0'?><svg>...") is False
+    assert _looks_like_raster(b"  <svg xmlns=...") is False
     w = spread_windows(3, 30.0)
     assert w[0] == (0.0, 10.0) and w[1] == (10.0, 20.0), w
     assert w[2][0] == 20.0 and w[2][1] > 30.0, w  # last window runs to the end

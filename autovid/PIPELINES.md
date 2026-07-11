@@ -3,9 +3,11 @@
 How the main processes work, end to end. Each section names the files involved, the
 inputs and outputs, and where the tunable knobs live (`config.py`).
 
-AutoVid turns a **topic** into finished vertical short-form videos in `output/`. The
-script step uses a hosted LLM (OpenRouter); everything else — voice, captions,
-background, assembly — runs locally and free.
+AutoVid turns a free-text **description** (filed under a preset **topic** category)
+into finished vertical short-form videos (30–60s) in `output/`. The script step
+uses a hosted LLM (OpenRouter) and scene-image lookup uses Pexels/Pixabay (free
+keys, optional); everything else — voice, captions, background, assembly — runs
+locally and free.
 
 ---
 
@@ -13,7 +15,7 @@ background, assembly — runs locally and free.
 
 | Entry point | What it drives | Notes |
 |---|---|---|
-| **`main.py`** (CLI) | The full generation pipeline | `python main.py --topic "economics" --count 3 [--character peter \| --dialogue peter,stewie]` |
+| **`main.py`** (CLI) | The full generation pipeline | `python main.py --topic economics --describe "why inflation hurts" --count 3 [--character peter \| --dialogue peter,stewie]` |
 | **`dashboard.py`** (web UI) | Two pages — **`/create`** (form + live per-video step tracker) and **`/`** Library (browse/tag/categorize past videos, topic memory) | `.\dashboard.ps1` → http://localhost:5000 |
 
 The dashboard never re-implements generation — it builds a `main.py` command and runs
@@ -30,21 +32,30 @@ There are two generation modes, chosen by whether `--dialogue` is present:
 
 ## 1. Script generation (`script_gen.py`)
 
-**Input:** topic string (+ count, or speaker list). **Output:** narration text, or a list of dialogue turns.
+**Input:** a free-text **describe** string (+ count, or speaker list). The **topic** is a
+preset category (`config.TOPICS`) used only for filing/memory — the script is written from
+`describe` (which defaults to the topic if omitted). **Output:** narration text, or a list
+of dialogue turns.
 
-The only step that calls the network. Uses an OpenAI-compatible client pointed at
-OpenRouter ([config.py:90](config.py) `get_client()`); model set by `OPENAI_CHAT_MODEL`.
+The only step that calls the LLM. Uses an OpenAI-compatible client pointed at
+OpenRouter ([config.py](config.py) `get_client()`); model set by `OPENAI_CHAT_MODEL`.
 
-**Single-narrator batch** — `generate_batch()`:
-1. `brainstorm_ideas(topic, count)` — asks the model for `count` distinct sub-angles as a
+**Single-narrator batch** — `generate_batch(describe, count)`:
+1. `brainstorm_ideas(describe, count)` — asks the model for `count` distinct sub-angles as a
    JSON array of hook-worthy titles.
-2. `write_script(topic, title)` — writes a ~110–150 word spoken script per idea (hook
-   first, punchy takeaway last).
+2. `write_script(describe, title)` — writes a spoken script per idea sized for the target
+   length window (`~MIN_SECONDS..MAX_SECONDS × 2.5` words, so it lands in 30–60s and isn't
+   too short), hook first, punchy takeaway last.
 
-**Dialogue** — `generate_dialogue(topic, speakers, max_seconds)` returns
-`[{"speaker", "line", "tone"}, ...]`. Word budget is `max_seconds * 2.2` (short-form is
-sped up). Each line carries a **tone** (`excited`, `sarcastic`, `deadpan`, …) that later
-shapes delivery — see §2.
+**Dialogue** — `generate_dialogue(describe, speakers, max_seconds)` returns
+`[{"speaker", "line", "tone"}, ...]`. Word budget is `MIN_SECONDS*2.2 .. max_seconds*2.2`
+(short-form is sped up). Each line carries a **tone** (`excited`, `sarcastic`, `deadpan`, …)
+that later shapes delivery — see §2.
+
+**Scene keywords** — `visual_keywords(describe, subject, script_text, n)` asks the model for
+`n` concrete, stock-photo-searchable keywords describing the narration *in order*, so the
+images in §5 can change through the video. Best-effort: returns `[]` on any failure and the
+caller falls back to the description/title.
 
 **Robustness** (worth knowing because hosted LLMs are flaky):
 - All calls retry with exponential backoff on network/rate-limit/5xx errors
@@ -72,10 +83,11 @@ Two stages, both free:
    to that trained voice ([tts_gen.py:136](tts_gen.py) `_rvc_convert`). This is the heavy
    part (pulls PyTorch; first use per model loads several seconds, then cached).
 
-**Graceful fallback is the key design point:** if a character has no RVC model, the model
-file is missing, or conversion fails, it keeps the base edge-tts voice and logs a warning
-rather than crashing ([tts_gen.py:141](tts_gen.py)). **This is why a new character works
-the moment you give it a `base_voice`, even before you have a trained `.pth`.**
+**RVC is required by default:** with `REQUIRE_RVC` on (the default), a missing model or a
+failed conversion is a **hard error** — so every voice is guaranteed to be the trained
+character, never a silent drop to the plain edge-tts voice ([tts_gen.py](tts_gen.py)
+`synthesize`). Set `REQUIRE_RVC=0` in `.env` to allow the base-voice fallback (handy for a
+brand-new character that doesn't have a `.pth` yet, or a keyless smoke run).
 
 Finally silence is trimmed off both ends so concatenated dialogue lines flow
 ([tts_gen.py:59](tts_gen.py)).
@@ -92,22 +104,29 @@ safe on GPU-less machines. `cpu:0` forces CPU but is much slower).
 
 ## 3. Captions (`captions.py`)
 
-**Input:** the script text + the audio time window(s). **Output:** a styled `.ass` subtitle file.
+**Input:** the narration `.wav` + the generated script text. **Output:** a styled `.ass`
+subtitle file, one big bold word per event.
 
-Captions are built **directly from the script text** — the exact words that were
-synthesized — so they can never mis-hear the voice (no transcription, no model to download or
-run). `_distribute()` spreads a run of text across a known time window, giving each word a
-slice proportional to its length (a cheap proxy for how long it takes to say); `write_ass()`
-emits one `Dialogue:` event per word, big and bold (style in `ASS_HEADER`).
+`from_audio(wav_path, script_text, duration, ass_path)` transcribes the audio with
+**faster-whisper** (`base.en`, CPU int8, downloaded on first run) for real word-level
+timestamps, then **reconciles** the transcript against the script so the words are always
+right *and* the timing is real:
 
-- **Single narration** — `from_script(script_text, duration, ass_path)` spreads the whole
-  script across `[0, duration]`.
-- **Dialogue** — `from_segments()` captions each turn's line within that turn's `[start, end]`
-  window (the timing `tts_gen.synthesize_dialogue` already measured per line), so captions
-  track the speaker switches.
+- `transcribe_words()` returns Whisper's `[{word, start, end}]`.
+- `_reconcile()` aligns Whisper's words to the script with `difflib` and, per opcode:
+  **equal** → trust Whisper (word + timing); **replace** → Whisper mis-heard, so keep its
+  timing span but use the script's word(s); **delete** → Whisper invented a word not in the
+  script → drop it; **insert** → Whisper missed a script word → slot it into the gap. This is
+  the "script as backup for a nonsensical word" behaviour.
+- Fallback: if Whisper returns nothing (or isn't available), `_distribute()` spreads the
+  script text across `[0, duration]` — the run never breaks over captions. `from_script()`
+  exposes this pure-script path for callers without audio.
 
-Timing is an approximation (proportional, not forced-aligned), but the **words are always
-exactly right**. No knobs; nothing to install.
+Dialogue captions come from the same `from_audio` call on the concatenated dialogue wav, with
+the joined turn lines as the script backup — Whisper's real timing tracks the speaker
+switches on its own.
+
+**Knobs:** none required; the model id is fixed in `_get_model()`.
 
 ---
 
@@ -131,21 +150,50 @@ pipeline still runs with zero assets ([background.py:100](background.py)).
 **Input:** background + narration wav + `.ass` captions + character overlays.
 **Output:** the final `output/NN-slug.mp4`.
 
-One ffmpeg call layers: background → character PNG overlay(s) → burned-in captions →
-narration audio. The character is scaled to `CHARACTER_WIDTH_FRAC` of the frame and pinned
-bottom-center.
+One ffmpeg call layers: background → overlays → burned-in captions → narration audio. Each
+overlay is a dict that carries its own geometry and optional time window, so the same code
+handles both the bottom character and the top scene images:
 
-- **Single narrator:** one overlay, always visible.
-- **Dialogue:** one overlay per speaker, each gated to its time window with
-  `enable='between(t,start,end)'` — so the on-screen face switches to the current speaker
-  ([assemble.py:62](assemble.py)).
+- `width_frac` → scaled to that fraction of the frame width (default `CHARACTER_WIDTH_FRAC`).
+- `pos` → ffmpeg overlay position (default bottom-center; scene images pass a top-center pos).
+- `start`/`end` → gated with `enable='between(t,start,end)'`; omit for always-visible.
 
-Overlays whose image file doesn't exist are silently dropped ([assemble.py:55](assemble.py)),
-so a missing PNG won't crash the render — you just get no face. Output is hard-capped at
-`MAX_SECONDS`. Encoding uses libx264 by default, with optional NVENC that auto-falls back to
-CPU if the GPU path fails ([config.py:62](config.py), `ffmpeg_util.run_encode`).
+So: the **character** is one bottom-center overlay (dialogue uses one per speaker, each gated
+to its `[start, end]` so the face switches to the current speaker), and the **scene images**
+(§ below) are top-center overlays, each gated to its window so they change through the video.
+Overlays whose image file doesn't exist are silently dropped ([assemble.py](assemble.py)), so
+a missing file won't crash the render. Output is hard-capped at `MAX_SECONDS`. Encoding uses
+libx264 by default, with optional NVENC that auto-falls back to CPU if the GPU path fails
+([config.py](config.py), `ffmpeg_util.run_encode`).
 
 **Knobs:** `CHARACTER_WIDTH_FRAC`, `CHARACTER_MARGIN`, `VIDEO_ENCODER`, `MAX_SECONDS`.
+
+### Scene images (`images.py`) & rate limiting (`ratelimit.py`)
+
+Relevant images are overlaid near the top and **change through the video**. For each of the
+`IMAGE_COUNT` (default 4) `visual_keywords` from §1, `fetch_many()` downloads one image from
+the first source that hits, trying sources in `IMAGE_SOURCES` order (default
+`pexels,pixabay,wikipedia`):
+
+- **wikipedia** — `generator=search` + `pageimages` returns the lead image of the best-matching
+  article; **no key**, so images work with zero API keys and it nails named entities. Prefers
+  the rasterized thumbnail (SVG originals are skipped — ffmpeg can't read them).
+- **pexels / pixabay** — free stock photos, need an API key. A browser User-Agent is sent to
+  avoid the CDNs' 403s.
+
+Downloads are guarded by `_looks_like_raster()`, which drops SVG/HTML (e.g. an error page) so a
+bad input can never fail the whole assemble — it's just skipped. `spread_windows()` splits the
+runtime into contiguous windows (the last runs long so the final image holds to the end), and
+`main.top_image_overlays()` turns each into a top-center overlay with a `[start, end]`. No
+sources / no results / offline → no images, and the video still builds.
+
+Every source request first passes `ratelimit.allow(source)`, a **cross-run ticker**
+(`.api_usage.json`) that records call timestamps and refuses a call once any limit is hit —
+**Pexels** 200/hour + 20,000/month, **Pixabay** 100/60s, **Wikipedia** self-limited 100/60s.
+Over the limit → that image is skipped, not an error.
+
+**Knobs:** `IMAGE_SOURCES`, `IMAGE_COUNT`, `IMAGE_WIDTH_FRAC`, `IMAGE_MARGIN_TOP`,
+`PEXELS_API_KEY`, `PIXABAY_API_KEY`.
 
 ---
 
@@ -222,8 +270,10 @@ renamed or touched. Managed by **`catalog.py`** (topic) and the tag helpers in
 
 ### Topic / category (the primary organizer) — `catalog.py`
 
-Every video belongs to one **topic** (= the `--topic` it was generated for), which is the
-"broader category" that groups videos into sets — economics, mathematics, medieval history…
+Every video belongs to one **topic** (= the `--topic` category it was generated under, now a
+preset choice from `config.TOPICS`), which groups videos into sets — economics, history,
+science… The free-text `--describe` is *not* the topic; it's the video's subject and drives
+the script (§1), while the topic is purely the filing category.
 
 - **`output/categories.json`** maps `filename → topic`. Written **automatically at generation
   time**: `main.py` calls `catalog.record()` as each video finishes ([main.py:65](main.py),
@@ -280,7 +330,7 @@ generation is sequential and CPU-bound, so there's no queue.
 - The thread streams stdout, keeping only our own pipeline log lines (filtered by `_KEEP`)
   and dropping RVC/fairseq/httpx noise.
 - The browser polls `GET /status`, which returns a **structured per-video progress model**:
-  `generate()` stashes the request (`count`, `mode`, `topic`) in `JOB["meta"]`, and
+  `generate()` stashes the request (`count`, `mode`, `topic`, `describe`) in `JOB["meta"]`, and
   `_parse_progress()` scans the log for each `[i]` line to compute how far each video has
   advanced through the five steps (Script → Voice → Captions → Background → Assemble). The
   Create page renders one step-tracker row per requested video, so a batch of 4 shows all
@@ -297,19 +347,19 @@ from the loaded process.
 ## Data flow at a glance
 
 ```
-topic ──> script_gen (LLM) ──> text / dialogue turns
-                                      │
-                                      ▼
-                              tts_gen (edge-tts ─▶ RVC) ──> narration.wav ──┐
-                                      │                                      │
-                                      ├──> captions (whisper) ──> .ass ──────┤
-                                      │                                      │
-              video index ──> background (gameplay/gradient) ──> bg.mp4 ─────┤
-                                                                             ▼
-                              character image(s) ──────────────────> assemble (ffmpeg)
-                                                                             │
-                                                                             ▼
-                                                                   output/NN-slug.mp4
+describe  ──> script_gen (LLM) ──> text / dialogue turns
+(topic = category)   │        └──> visual_keywords ──> images (Wikipedia/Pexels/Pixabay) ──> imgs ─┐
+                     ▼                                     (ratelimit ticker)                  │
+             tts_gen (edge-tts ─▶ RVC) ──> narration.wav ──────────────────────────────────┐  │
+                     │                          │                                           │  │
+                     │                          └──> captions (whisper + script) ──> .ass ──┤  │
+                     │                                                                       │  │
+   video index ──> background (gameplay/gradient) ──> bg.mp4 ──────────────────────────────┤  │
+                                                                                            ▼  ▼
+                                     character image(s) ────────────────────────> assemble (ffmpeg)
+                                                                                            │
+                                                                                            ▼
+                                                                                  output/NN-slug.mp4
 ```
 
 Intermediate artifacts land in `work/`; finished videos in `output/`.

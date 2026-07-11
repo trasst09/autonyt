@@ -87,20 +87,21 @@ def _chat(client, prompt: str, temperature: float) -> str:
     return resp.choices[0].message.content.strip()
 
 
-def brainstorm_ideas(topic: str, count: int) -> list[str]:
+def brainstorm_ideas(describe: str, count: int) -> list[str]:
     client = get_client()
-    prompt = f"""You are brainstorming short-form video ideas (under 60 seconds when narrated)
-for the broad topic: "{topic}".
+    prompt = f"""You are brainstorming short-form video ideas ({config.MIN_SECONDS}-{config.MAX_SECONDS}
+seconds when narrated) for this description of what the video should be about:
+"{describe}".
 
 Give me {count} distinct, specific sub-angles. Each should:
-- Be narrow enough to explain fully in under 60 seconds
+- Be narrow enough to explain fully in {config.MIN_SECONDS}-{config.MAX_SECONDS} seconds
 - Have a hook-worthy title (curiosity gap, surprising claim, or concrete question)
 - Not overlap with the others
 
 Respond ONLY with a JSON array of strings, nothing else. Example format:
 ["Why does inflation make everyone poorer at once?", "The 2008 crash, explained in one grocery store analogy"]
 """
-    log.info("Brainstorming %d ideas for topic %r", count, topic)
+    log.info("Brainstorming %d ideas for %r", count, describe)
     raw = _chat(client, prompt, temperature=0.9)
 
     ideas = _parse_ideas(raw)
@@ -140,12 +141,17 @@ def _parse_ideas(raw: str):
     return parsed
 
 
-def write_script(topic: str, idea_title: str) -> str:
+def write_script(describe: str, idea_title: str) -> str:
     client = get_client()
+    # ~2.5 spoken words/sec at the sped-up short-form rate -> word window for
+    # the target length, so scripts land in the 30-60s range, not shorter.
+    lo_words = int(config.MIN_SECONDS * 2.5)
+    hi_words = int(config.MAX_SECONDS * 2.5)
     prompt = f"""Write a spoken narration script for a short-form video (TikTok/Shorts style,
-UNDER 60 seconds when read aloud -- roughly 110-150 words MAX).
+{config.MIN_SECONDS}-{config.MAX_SECONDS} seconds when read aloud -- roughly {lo_words}-{hi_words} words,
+and NOT shorter than {lo_words} words so it fills at least {config.MIN_SECONDS} seconds).
 
-Broad topic: {topic}
+Video description: {describe}
 Specific angle: {idea_title}
 
 Rules:
@@ -179,22 +185,27 @@ Respond ONLY with a JSON array of exactly {n} short strings, nothing else."""
     return kws[:n] if kws else []
 
 
-def generate_dialogue(topic: str, speakers: list[str], max_seconds: int = 60) -> list[dict]:
+def generate_dialogue(describe: str, speakers: list[str], max_seconds: int = 60) -> list[dict]:
     """Return a back-and-forth dialogue as [{"speaker": <name>, "line": ...}, ...],
-    using only the given speaker names, short enough to fit under max_seconds."""
+    using only the given speaker names, timed to land in the target length window."""
     client = get_client()
     word_budget = int(max_seconds * 2.2)  # ~sped-up short-form pacing
+    min_words = int(config.MIN_SECONDS * 2.2)
     names = ", ".join(speakers)
     tones = "neutral, excited, angry, shouting, sarcastic, deadpan, smug, confused, nervous, sad, whisper"
-    prompt = f"""Write a funny, fast-paced back-and-forth dialogue between {names} about "{topic}",
+    prompt = f"""Write a funny, fast-paced dialogue between {names} based on this brief: "{describe}",
 in the style of Family Guy cutaway banter.
 
 Rules:
-- UNDER {max_seconds} seconds total when read aloud -- {word_budget} words MAX across ALL lines combined.
+- {config.MIN_SECONDS}-{max_seconds} seconds total when read aloud -- between {min_words} and {word_budget}
+  words across ALL lines combined (at least {min_words} so it isn't too short).
 - Write NATURAL, FLOWING spoken lines -- complete thoughts (1-2 full sentences each),
   not clipped one- or two-word fragments. It should sound like a real conversation
   with momentum, not a choppy list.
-- Alternate speakers, in-character, energetic and a little chaotic.
+- FOLLOW any direction in the brief about who leads and how they interact -- e.g. one
+  character mainly talks while the others chime in as support, or someone interrupts a
+  lot. If the brief doesn't say, alternate speakers evenly. Keep everyone in-character,
+  energetic and a little chaotic.
 - Give EACH line a "tone" describing how it's delivered -- one of: {tones}.
   Vary the tones so the delivery has emotional range.
 - Open with a hook, end on a punchline.
@@ -202,7 +213,7 @@ Rules:
 - Output ONLY a JSON array of objects, nothing else. Example:
 [{{"speaker": "{speakers[0]}", "tone": "excited", "line": "..."}}, {{"speaker": "{speakers[1] if len(speakers) > 1 else speakers[0]}", "tone": "sarcastic", "line": "..."}}]
 """
-    log.info("Writing dialogue for %r among %s", topic, speakers)
+    log.info("Writing dialogue for %r among %s", describe, speakers)
     raw = _chat(client, prompt, temperature=0.9)
     turns = _parse_turns(raw, speakers)
     if turns is not None:
@@ -243,11 +254,11 @@ def _parse_turns(raw: str, speakers: list[str]):
     return turns
 
 
-def generate_batch(topic: str, count: int) -> list[dict]:
-    ideas = brainstorm_ideas(topic, count)
+def generate_batch(describe: str, count: int) -> list[dict]:
+    ideas = brainstorm_ideas(describe, count)
     batch = []
     for idea in ideas:
-        script = write_script(topic, idea)
+        script = write_script(describe, idea)
         batch.append({"title": idea, "script": script})
     return batch
 

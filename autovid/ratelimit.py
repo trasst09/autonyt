@@ -24,9 +24,11 @@ import config
 log = logging.getLogger(__name__)
 
 # provider -> list of (max_calls, window_seconds)
+# Wikipedia (MediaWiki API) has no per-key quota; we self-limit to stay polite.
 LIMITS = {
     "pexels": [(200, 3600), (20000, 30 * 24 * 3600)],
     "pixabay": [(100, 60)],
+    "wikipedia": [(100, 60)],
 }
 
 
