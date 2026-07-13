@@ -1,27 +1,29 @@
 # AutoVid — Peter Griffin over Minecraft Parkour
 
 **Describe** the video you want and pick a **topic** category, and it generates a
-batch of short-form videos (30–60s each) — Peter Griffin narrating over gameplay
+batch of short-form videos (~45–50s each) — Peter Griffin narrating over gameplay
 footage:
 
 1. **OpenRouter** (free Nemotron 3 Ultra 550B by default) brainstorms N video
-   ideas from your description and writes a 30–60s script for each.
+   ideas from your description and writes a script for each (~45–50s, up to 75).
 2. **edge-tts** (free, no key) speaks each script in the character's voice (sped
    up for short-form), then **RVC** converts the timbre to that character. RVC is
    required by default (`REQUIRE_RVC`) so every voice is the real character.
 3. **Captions** are timed by transcribing the narration with **faster-whisper**
    (real word-level timing), and the generated script fixes any word Whisper
    mis-hears — so timing is accurate *and* the words are always right.
-4. **Scene images** relevant to the script (Wikipedia + optional Pexels/Pixabay)
-   are overlaid near the top and **change through the video**, one per "scene".
-   Wikipedia needs no key, so images work even with zero API keys.
+4. **Scene images** relevant to the script (Wikipedia + Commons + Openverse,
+   plus optional Pexels/Pixabay/Unsplash) are overlaid near the top and
+   **appear when the narration mentions them** — the script step itself picks
+   how many scenes and where, not a fixed interval. Wikipedia, Commons, and
+   Openverse need no key, so images work even with zero API keys.
 5. **ffmpeg** picks a random clip from `assets/backgrounds/`, crops it to 9:16,
    overlays the character's PNG + scene images, and burns in audio + captions →
    final MP4.
 
 The script step (OpenRouter) needs a key; the default model is free. Stock
-images are optional and free with a Pexels/Pixabay key. Everything else runs
-locally.
+images are optional and free with a Pexels/Pixabay/Unsplash key. Everything
+else runs locally.
 
 ## Already set up
 
@@ -34,10 +36,11 @@ You do **not** need to install anything.
 1. Put your OpenRouter key in `.env` (the file exists — paste after
    `OPENROUTER_API_KEY=`). Get one at https://openrouter.ai/keys. It's used only
    for the script step, and the default model is **free**.
-2. *(Optional)* Scene images come from **Wikipedia** by default (no key needed).
-   To also pull free stock photos, add a **Pexels** and/or **Pixabay** key in
-   `.env` (`PEXELS_API_KEY=` / `PIXABAY_API_KEY=`) — https://www.pexels.com/api/
-   and https://pixabay.com/api/docs/.
+2. *(Optional)* Scene images come from **Wikipedia**, **Commons**, and
+   **Openverse** by default (no key needed). To also pull free stock photos,
+   add a **Pexels**, **Pixabay**, and/or **Unsplash** key in `.env`
+   (`PEXELS_API_KEY=` / `PIXABAY_API_KEY=` / `UNSPLASH_API_KEY=`) — https://www.pexels.com/api/,
+   https://pixabay.com/api/docs/, https://unsplash.com/developers.
 
 ### Option A — Dashboard (recommended)
 
@@ -115,30 +118,54 @@ presets in `TONE_PROSODY` in [tts_gen.py](tts_gen.py).
 
 ## Length & pacing
 
-- **30–60s target:** scripts/dialogue aim to land between `MIN_SECONDS` (30) and
-  `MAX_SECONDS` (60); assembly hard-caps the output at `MAX_SECONDS` as a safety
-  net. Change either in `.env`.
+- **~45–50s sweet spot:** scripts/dialogue aim for the low end of `MIN_SECONDS`
+  (45) to `MAX_SECONDS` (75) — biased to ~45–50s but allowed to run longer;
+  assembly hard-caps at `MAX_SECONDS`. The word-count floor is enforced, not just
+  requested: if a script/dialogue comes back short, it's automatically sent back
+  to the model to expand (up to 3 tries) before being accepted, since small/free
+  models often ignore the target otherwise. If videos still come out shorter/longer
+  than you want, nudge `WORDS_PER_SECOND` (default 3.0 — higher = longer scripts)
+  or `MIN_SECONDS` in `.env`.
 - **Speed:** voice is sped up via `TTS_RATE` (default `+25%`). Change it in
-  `.env` (e.g. `TTS_RATE=+40%` faster, `+10%` calmer).
+  `.env` (e.g. `TTS_RATE=+40%` faster, `+10%` calmer). Note `TTS_RATE` and
+  `WORDS_PER_SECOND` are related — a faster rate fits more words per second.
 
-## Scene images (Wikipedia / Pexels / Pixabay)
+## Scene images (Wikipedia / Commons / Openverse / Pexels / Pixabay / Unsplash)
 
-Each video shows relevant images near the top that **change through the runtime** —
-the script step picks `IMAGE_COUNT` (default 4) ordered visual keywords, and one
-image per keyword is fetched and shown for its slice of the video. Sources are
-tried in the `IMAGE_SOURCES` order (default `pexels,pixabay,wikipedia`):
+Each video shows relevant images near the top that **appear when the script calls
+for them, and disappear again** — the script step (`script_gen.visual_keywords`)
+reads its own narration and decides, on its own judgment, how many distinct visual
+moments there are and where each one starts (a "cue" quote marking the exact spot),
+so a new image comes on screen exactly when the topic shifts, not on a fixed timer
+(the first image opens the video) — it's told to lean toward *more* images rather
+than fewer, giving any specific named person/place/object/statistic its own image
+even when the broader topic hasn't changed. Each image then holds for `IMAGE_HOLD_SECONDS`
+(default 5s) and goes back off screen — a blank gap — unless the next cue arrives
+sooner, in which case it's cut off right there instead. `SECONDS_PER_IMAGE` is only
+a sanity **ceiling** on the count (scaled to video length), not a target — the model
+can and does use fewer. Sources are tried in `IMAGE_SOURCES` order (default
+`wikipedia,commons,openverse,pexels,pixabay,unsplash`):
 
-- **Wikipedia** — lead image of the best-matching article. **No key**, always on,
-  and great for named people/places/things. This means images work even with
-  **zero API keys**.
-- **Pexels / Pixabay** — free stock photos; add `PEXELS_API_KEY` / `PIXABAY_API_KEY`
-  to `.env` to enable. Reorder to taste, e.g. `IMAGE_SOURCES=wikipedia,pexels`.
+- **Wikipedia** — lead image of the best-matching article. **No key**, unlimited,
+  and great for named people/places/things.
+- **Commons** — Wikimedia Commons' own media search (not just an article's lead
+  image), so it covers anything with a Commons category or gallery. **No key**.
+- **Openverse** — openverse.org's CC-licensed image search, which itself aggregates
+  Flickr, Wikimedia Commons, museums, and more. **No key**, broadens the pool
+  beyond what any single source has.
+  All three are **first by default**, so most images come from them and images
+  work even with **zero API keys**.
+- **Pexels / Pixabay / Unsplash** — free stock photos, used as a fallback; add
+  `PEXELS_API_KEY` / `PIXABAY_API_KEY` / `UNSPLASH_API_KEY` to `.env` to enable.
+  Reorder to taste, e.g. `IMAGE_SOURCES=pexels,wikipedia`.
 
-`IMAGE_COUNT=1` restores a single image. A cross-run **rate-limit ticker**
-(`ratelimit.py`, `.api_usage.json`) keeps calls under the free tiers — **Pexels**
-200/hour + 20,000/month, **Pixabay** 100/60s, **Wikipedia** self-limited 100/60s.
-Over the limit → that image is skipped, the video still builds. Geometry knobs:
-`IMAGE_WIDTH_FRAC` (0.9), `IMAGE_MARGIN_TOP` (120).
+Raise `SECONDS_PER_IMAGE` to lower the ceiling; raise `IMAGE_HOLD_SECONDS` for
+images to stay on longer (or shrink the gaps between them). A cross-run
+**rate-limit ticker** (`ratelimit.py`, `.api_usage.json`) keeps calls under the
+free tiers — **Pexels** 200/hour + 20,000/month, **Pixabay** 100/60s,
+**Unsplash** 50/hour, **Wikipedia**, **Commons**, and **Openverse** self-limited
+100/60s. Over the limit → that image is skipped, the video still builds.
+Geometry knobs: `IMAGE_WIDTH_FRAC` (0.9), `IMAGE_MARGIN_TOP` (120).
 
 ## GPU
 

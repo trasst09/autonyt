@@ -83,12 +83,14 @@ def _wanted(line: str) -> bool:
     return any(k in line for k in _KEEP) or line.startswith("ERROR")
 
 
-def _run_job(cmd):
+def _run_job(cmd, env_overrides=None):
     JOB.update(running=True, lines=[], cmd=" ".join(cmd[1:]), returncode=None,
                started=time.time())
+    env = {**os.environ, **(env_overrides or {})}
     try:
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                text=True, bufsize=1, cwd=os.path.dirname(os.path.abspath(__file__)))
+                                text=True, bufsize=1, cwd=os.path.dirname(os.path.abspath(__file__)),
+                                env=env)
         for line in proc.stdout:
             line = line.rstrip()
             if line and _wanted(line):
@@ -211,9 +213,10 @@ def create():
                                   default_char=config.DEFAULT_CHARACTER,
                                   topics=topics,
                                   min_seconds=config.MIN_SECONDS,
+                                  sweet_seconds=config.MIN_SECONDS + 5,
                                   max_seconds=config.MAX_SECONDS,
+                                  tts_rate_default=int(config.TTS_RATE.rstrip("%")),
                                   done_step=_DONE_STEP,
-                                  image_count=config.IMAGE_COUNT,
                                   img_sources=img_sources)
 
 
@@ -244,6 +247,20 @@ def generate():
         count = max(1, min(10, int(data.get("count", 1))))
     except (TypeError, ValueError):
         return {"error": "Count must be a number."}, 400
+    try:
+        rate = max(-40, min(100, int(data.get("ttsRate", config.TTS_RATE.rstrip("%")))))
+    except (TypeError, ValueError):
+        return {"error": "Talking speed must be a number."}, 400
+    try:
+        target = max(20, min(90, int(data.get("targetSeconds", config.MIN_SECONDS))))
+    except (TypeError, ValueError):
+        return {"error": "Video length must be a number."}, 400
+    # TTS_RATE/MIN_SECONDS/MAX_SECONDS are read straight from the environment by
+    # config.py, so overriding them for just this subprocess is enough -- no
+    # argparse/config plumbing needed. Keep the same MIN..MAX gap (30s) as the
+    # defaults these sliders start from.
+    env_overrides = {"TTS_RATE": f"{rate:+d}%", "MIN_SECONDS": str(target),
+                      "MAX_SECONDS": str(target + 30)}
 
     cmd = [sys.executable, "main.py", "--topic", topic, "--describe", describe,
            "--count", str(count)]
@@ -265,7 +282,8 @@ def generate():
 
     JOB["meta"] = {"count": count, "mode": mode, "topic": topic,
                    "describe": describe, "who": who}
-    threading.Thread(target=_run_job, args=(cmd,), daemon=True).start()
+    threading.Thread(target=_run_job, args=(cmd,), kwargs={"env_overrides": env_overrides},
+                     daemon=True).start()
     return {"ok": True}
 
 
@@ -354,6 +372,8 @@ _CSS = """
   label { display:block; margin:14px 0 5px; font-size:13px; color:#b6bccb; }
   input[type=text], input[type=number], input[type=file], select { width:100%; padding:9px 11px;
     background:#12151c; border:1px solid var(--line2); border-radius:8px; color:var(--txt); font-size:14px; }
+  input[type=range] { width:100%; accent-color:var(--acc); }
+  label .val { float:right; color:#cfe0ff; font-weight:600; }
   .go { margin-top:20px; width:100%; padding:11px; background:var(--acc); border:0; border-radius:8px;
     color:#fff; font-size:15px; font-weight:600; cursor:pointer; }
   .go:disabled { opacity:.5; cursor:not-allowed; }
@@ -460,9 +480,15 @@ CREATE_PAGE = _HEAD + """
       <div class="f narrow"><label>How many</label>
         <input type="number" id="count" value="1" min="1" max="10"></div>
     </div>
+    <div class="row">
+      <div class="f"><label>Talking speed <span class="val" id="rate-val"></span></label>
+        <input type="range" id="rate" min="-40" max="100" step="5" value="{{tts_rate_default}}" oninput="updRate()"></div>
+      <div class="f"><label>Video length <span class="val" id="len-val"></span></label>
+        <input type="range" id="length" min="20" max="90" step="5" value="{{min_seconds}}" oninput="updLen()"></div>
+    </div>
     <p class="s" style="color:var(--mut);margin-top:8px;line-height:1.7">
-      Each video runs {{min_seconds}}–{{max_seconds}}s · voices via RVC · captions from Whisper (script-corrected)<br>
-      {% if img_sources %}🖼️ Scene images: on — up to {{image_count}} per video via {{ img_sources|join(' + ') }}{% else %}🖼️ Scene images: off — add a Pexels/Pixabay key to <code>.env</code> to enable{% endif %}
+      Voices via RVC · captions from Whisper (script-corrected)<br>
+      {% if img_sources %}🖼️ Scene images: on — cued to the narration (appear as the script mentions them) via {{ img_sources|join(' + ') }}{% else %}🖼️ Scene images: off — set <code>IMAGE_SOURCES</code> in <code>.env</code>{% endif %}
     </p>
     <label>Mode</label>
     <div class="modes">
@@ -522,6 +548,11 @@ function setMode(m){ mode=m;
   document.getElementById('single-opts').style.display = m=='single'?'block':'none';
   document.getElementById('dialogue-opts').style.display = m=='dialogue'?'block':'none';
 }
+function updRate(){ const v=+document.getElementById('rate').value;
+  document.getElementById('rate-val').textContent=(v>=0?'+':'')+v+'%'; }
+function updLen(){ const v=+document.getElementById('length').value;
+  document.getElementById('len-val').textContent='~'+v+'–'+(v+30)+'s'; }
+updRate(); updLen();
 function esc(s){ return (s||'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
 function stepCls(s, step, running){
   if(step>={{done_step}} || s<step) return 'done';
@@ -558,7 +589,9 @@ async function generate(){
   document.getElementById('done-msg').style.display='none';
   const body={ topic:document.getElementById('topic').value,
     describe:document.getElementById('describe').value,
-    count:document.getElementById('count').value, mode };
+    count:document.getElementById('count').value, mode,
+    ttsRate:document.getElementById('rate').value,
+    targetSeconds:document.getElementById('length').value };
   if(mode=='single'){ body.character=document.getElementById('character').value; }
   else { body.speakers=[...document.querySelectorAll('.spk:checked')].map(x=>x.value); }
   const r=await fetch('/generate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});

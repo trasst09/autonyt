@@ -28,18 +28,26 @@ import images
 log = logging.getLogger(__name__)
 
 
-def top_image_overlays(slug: str, duration: float, queries: list) -> list:
-    """Fetch a relevant stock image per query and return top-center overlay dicts
-    that change across the runtime (one time-window each). Empty list if none
-    could be fetched (missing keys / no results / offline)."""
+def top_image_overlays(slug: str, duration: float, scenes: list, script_text: str) -> list:
+    """Fetch an image per scene and time each to where its cue appears in the
+    script, so images come on when the narration calls for them. `scenes` is a
+    list of {"query", "cue"}. Empty list if none could be fetched (no sources /
+    no results / offline)."""
     prefix = os.path.join(config.WORK_DIR, f"{slug}_top")
-    paths = images.fetch_many(queries, prefix)
-    if not paths:
+    kept = []
+    for i, sc in enumerate(scenes):
+        query = (sc.get("query") or "").strip()
+        if not query:
+            continue
+        path = f"{prefix}_{i}.jpg"
+        if images.fetch([query], path):
+            kept.append({"path": path, "cue": sc.get("cue", "")})
+    if not kept:
         return []
     pos = f"(W-w)/2:{config.IMAGE_MARGIN_TOP}"
-    windows = images.spread_windows(len(paths), duration)
-    return [{"image": p, "pos": pos, "width_frac": config.IMAGE_WIDTH_FRAC,
-             "start": s, "end": e} for p, (s, e) in zip(paths, windows)]
+    windows = images.cue_windows(script_text, duration, [k["cue"] for k in kept])
+    return [{"image": k["path"], "pos": pos, "width_frac": config.IMAGE_WIDTH_FRAC,
+             "start": s, "end": e} for k, (s, e) in zip(kept, windows)]
 
 
 def slugify(text: str) -> str:
@@ -76,9 +84,10 @@ def build_one_video(topic: str, describe: str, idea_title: str, script_text: str
     background.generate_background(duration, bg_path, seed=idx)
 
     log.info("[%d] choosing scene images...", idx)
-    keywords = script_gen.visual_keywords(describe, idea_title, script_text, config.IMAGE_COUNT) \
-        or [idea_title, describe]
-    tops = top_image_overlays(slug, duration, keywords)
+    scenes = script_gen.visual_keywords(describe, idea_title, script_text,
+                                        config.image_cap_for(duration)) \
+        or [{"query": idea_title, "cue": ""}, {"query": describe, "cue": ""}]
+    tops = top_image_overlays(slug, duration, scenes, script_text)
 
     log.info("[%d] assembling final video (%d scene image(s))...", idx, len(tops))
     overlays = tops + [{"image": character.get("image")}]
@@ -119,9 +128,10 @@ def build_dialogue_video(topic: str, describe: str, idx: int, speakers: list):
     background.generate_background(duration, bg_path, seed=idx)
 
     log.info("[%d] choosing scene images...", idx)
-    keywords = script_gen.visual_keywords(describe, "a conversation", full_script, config.IMAGE_COUNT) \
-        or [describe]
-    tops = top_image_overlays(slug, duration, keywords)
+    scenes = script_gen.visual_keywords(describe, "a conversation", full_script,
+                                        config.image_cap_for(duration)) \
+        or [{"query": describe, "cue": ""}]
+    tops = top_image_overlays(slug, duration, scenes, full_script)
 
     log.info("[%d] assembling final video (%d scene image(s), speaker overlays)...", idx, len(tops))
     overlays = tops + segments

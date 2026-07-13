@@ -4,10 +4,10 @@ How the main processes work, end to end. Each section names the files involved, 
 inputs and outputs, and where the tunable knobs live (`config.py`).
 
 AutoVid turns a free-text **description** (filed under a preset **topic** category)
-into finished vertical short-form videos (30–60s) in `output/`. The script step
-uses a hosted LLM (OpenRouter) and scene-image lookup uses Pexels/Pixabay (free
-keys, optional); everything else — voice, captions, background, assembly — runs
-locally and free.
+into finished vertical short-form videos (~45–50s, up to 75) in `output/`. The script step
+uses a hosted LLM (OpenRouter) and scene-image lookup uses Wikipedia/Openverse
+(free, keyless) plus Pexels/Pixabay/Unsplash (free keys, optional); everything
+else — voice, captions, background, assembly — runs locally and free.
 
 ---
 
@@ -21,6 +21,13 @@ locally and free.
 The dashboard never re-implements generation — it builds a `main.py` command and runs
 it as a subprocess ([dashboard.py:99](dashboard.py) `generate()`), streaming the log
 back to the browser. So the two modes always produce identical output.
+
+The Create form also has **Talking speed** and **Video length** sliders. Both map straight to
+env vars `config.py` already reads (`TTS_RATE`, `MIN_SECONDS`/`MAX_SECONDS`) — `generate()`
+clamps them (speed -40%..+100%, length 20..90s, `MAX_SECONDS = length + 30`) and passes them as
+`env_overrides` to the `main.py` subprocess's environment ([dashboard.py](dashboard.py)
+`_run_job`), so no CLI flags or config plumbing were needed for this. Only that one generation
+run is affected; the `.env` defaults are untouched.
 
 There are two generation modes, chosen by whether `--dialogue` is present:
 
@@ -44,18 +51,28 @@ OpenRouter ([config.py](config.py) `get_client()`); model set by `OPENAI_CHAT_MO
 1. `brainstorm_ideas(describe, count)` — asks the model for `count` distinct sub-angles as a
    JSON array of hook-worthy titles.
 2. `write_script(describe, title)` — writes a spoken script per idea sized for the target
-   length window (`~MIN_SECONDS..MAX_SECONDS × 2.5` words, so it lands in 30–60s and isn't
-   too short), hook first, punchy takeaway last.
+   length. It aims for the **sweet spot ~`MIN_SECONDS`..`MIN_SECONDS+5`** (default 45–50s),
+   may run up to `MAX_SECONDS`, and uses `WORDS_PER_SECOND` (default 3.0, a calibration knob
+   tracking `TTS_RATE`) to turn seconds into a word budget. Hook first, punchy takeaway last.
+   Small/free models often ignore that word-count target and default to a habitual ~90-word
+   answer regardless (which is exactly 30s at the default rate) — so the word count is checked
+   after the fact, and if it's under the floor, a follow-up prompt asks the model to expand the
+   *same* script (up to 2 tries) instead of silently shipping an under-length video.
 
 **Dialogue** — `generate_dialogue(describe, speakers, max_seconds)` returns
-`[{"speaker", "line", "tone"}, ...]`. Word budget is `MIN_SECONDS*2.2 .. max_seconds*2.2`
-(short-form is sped up). Each line carries a **tone** (`excited`, `sarcastic`, `deadpan`, …)
-that later shapes delivery — see §2.
+`[{"speaker", "line", "tone"}, ...]`, using the same `WORDS_PER_SECOND` word budget and the same
+expand-if-short enforcement (summed across all lines). Each line carries a **tone** (`excited`,
+`sarcastic`, `deadpan`, …) that later shapes delivery — see §2.
 
-**Scene keywords** — `visual_keywords(describe, subject, script_text, n)` asks the model for
-`n` concrete, stock-photo-searchable keywords describing the narration *in order*, so the
-images in §5 can change through the video. Best-effort: returns `[]` on any failure and the
-caller falls back to the description/title.
+**Scene keywords** — `visual_keywords(describe, subject, script_text, max_n)` asks the model to
+find its *own* scenes *in order*: as many moments as the narration's visual focus actually
+changes, PLUS one for every specific named subject mentioned (a named person, place, event,
+object, or statistic) even without a broader topic shift -- it's told to err toward more images
+rather than fewer. Each is `{"query", "cue"}` (`query` a concrete image search keyword, `cue` a
+short exact quote marking **where** that image should appear), up to `max_n` as a sanity ceiling
+only — the model decides the real count, not a forced target, so §5 brings a new image on
+exactly when the script moves to something new. Best-effort: returns `[]` on any failure and the
+caller falls back to the description/title (no cue → even spacing).
 
 **Robustness** (worth knowing because hosted LLMs are flaky):
 - All calls retry with exponential backoff on network/rate-limit/5xx errors
@@ -170,30 +187,43 @@ libx264 by default, with optional NVENC that auto-falls back to CPU if the GPU p
 
 ### Scene images (`images.py`) & rate limiting (`ratelimit.py`)
 
-Relevant images are overlaid near the top and **change through the video**. For each of the
-`IMAGE_COUNT` (default 4) `visual_keywords` from §1, `fetch_many()` downloads one image from
-the first source that hits, trying sources in `IMAGE_SOURCES` order (default
-`pexels,pixabay,wikipedia`):
+Relevant images are overlaid near the top and **appear when the script calls for them** (see
+timing below). The count/timing is decided by §1's `visual_keywords()`, not a fixed interval;
+`config.image_cap_for(duration)` ≈ one image every `SECONDS_PER_IMAGE` (default 2) is passed
+in only as a sanity ceiling (a 60s video caps at ~30), the model can and does return fewer. For
+each scene, `top_image_overlays()` downloads one image from the first source that hits, trying
+sources in `IMAGE_SOURCES` order (default `wikipedia,commons,openverse,pexels,pixabay,unsplash`):
 
 - **wikipedia** — `generator=search` + `pageimages` returns the lead image of the best-matching
-  article; **no key**, so images work with zero API keys and it nails named entities. Prefers
-  the rasterized thumbnail (SVG originals are skipped — ffmpeg can't read them).
-- **pexels / pixabay** — free stock photos, need an API key. A browser User-Agent is sent to
-  avoid the CDNs' 403s.
+  article; **no key**, unlimited, so images work with zero API keys and it nails named entities.
+  Prefers the rasterized thumbnail (SVG originals are skipped — ffmpeg can't read them).
+- **commons** — Wikimedia Commons' own `generator=search` over the File: namespace, returning
+  `imageinfo.thumburl`; **no key**. Broader than `wikipedia` since it's not limited to one
+  article's lead image — anything with a Commons category/gallery is reachable.
+- **openverse** — openverse.org's CC-licensed image search; **no key**, and itself an aggregator
+  over Flickr, Wikimedia Commons, museums, and more, so it broadens the pool beyond any one site.
+  All three keyless sources are **first by default**, so most images come from them and the
+  rate-limited stock APIs are only a fallback.
+- **pexels / pixabay / unsplash** — free stock photos, need an API key, used as a fallback. A
+  browser User-Agent is sent to avoid the CDNs' 403s.
 
 Downloads are guarded by `_looks_like_raster()`, which drops SVG/HTML (e.g. an error page) so a
-bad input can never fail the whole assemble — it's just skipped. `spread_windows()` splits the
-runtime into contiguous windows (the last runs long so the final image holds to the end), and
-`main.top_image_overlays()` turns each into a top-center overlay with a `[start, end]`. No
-sources / no results / offline → no images, and the video still builds.
+bad input can never fail the whole assemble — it's just skipped. `cue_windows()` times each
+kept image to where its cue phrase appears in the script (the first image opens the video); each
+then holds for `IMAGE_HOLD_SECONDS` (default 5s) and goes back OFF screen — a blank gap — before
+the next one's window starts, unless that next cue arrives sooner, in which case this one is cut
+off right there instead (no overlap, no contiguous coverage of the whole video). A missing cue
+falls back to even spacing. `main.top_image_overlays()` turns each kept scene into a top-center
+overlay with a `[start, end]`. No sources / no results / offline → no images, video still builds.
 
 Every source request first passes `ratelimit.allow(source)`, a **cross-run ticker**
 (`.api_usage.json`) that records call timestamps and refuses a call once any limit is hit —
-**Pexels** 200/hour + 20,000/month, **Pixabay** 100/60s, **Wikipedia** self-limited 100/60s.
-Over the limit → that image is skipped, not an error.
+**Pexels** 200/hour + 20,000/month, **Pixabay** 100/60s, **Unsplash** 50/hour, **Wikipedia**,
+**Commons**, and **Openverse** self-limited 100/60s. Over the limit → that image is skipped,
+not an error.
 
-**Knobs:** `IMAGE_SOURCES`, `IMAGE_COUNT`, `IMAGE_WIDTH_FRAC`, `IMAGE_MARGIN_TOP`,
-`PEXELS_API_KEY`, `PIXABAY_API_KEY`.
+**Knobs:** `IMAGE_SOURCES`, `SECONDS_PER_IMAGE`, `IMAGE_HOLD_SECONDS`, `IMAGE_WIDTH_FRAC`,
+`IMAGE_MARGIN_TOP`, `PEXELS_API_KEY`, `PIXABAY_API_KEY`, `UNSPLASH_API_KEY`.
 
 ---
 
@@ -348,7 +378,7 @@ from the loaded process.
 
 ```
 describe  ──> script_gen (LLM) ──> text / dialogue turns
-(topic = category)   │        └──> visual_keywords ──> images (Wikipedia/Pexels/Pixabay) ──> imgs ─┐
+(topic = category)   │        └──> visual_keywords ──> images (Wikipedia/Commons/Openverse/Pexels/Pixabay/Unsplash) ──> imgs ─┐
                      ▼                                     (ratelimit ticker)                  │
              tts_gen (edge-tts ─▶ RVC) ──> narration.wav ──────────────────────────────────┐  │
                      │                          │                                           │  │

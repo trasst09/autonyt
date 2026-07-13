@@ -5,10 +5,12 @@ kept on disk (config.API_USAGE_FILE) as a list of call timestamps per provider,
 pruned to the longest window.
 
 Free-tier limits (looked up 2026-07):
-  Pexels : 200 requests / hour AND 20,000 requests / month
-           https://help.pexels.com/hc/en-us/articles/900005851863
-  Pixabay: 100 requests / 60 seconds
-           https://pixabay.com/api/docs/
+  Pexels  : 200 requests / hour AND 20,000 requests / month
+            https://help.pexels.com/hc/en-us/articles/900005851863
+  Pixabay : 100 requests / 60 seconds
+            https://pixabay.com/api/docs/
+  Unsplash: 50 requests / hour (demo tier)
+            https://unsplash.com/documentation#rate-limiting
 
 A call is allowed only if EVERY limit for the provider still has headroom; the
 image step is best-effort, so a blocked call just means "no image this time".
@@ -24,11 +26,14 @@ import config
 log = logging.getLogger(__name__)
 
 # provider -> list of (max_calls, window_seconds)
-# Wikipedia (MediaWiki API) has no per-key quota; we self-limit to stay polite.
+# Wikipedia, Commons, and Openverse have no per-key quota; we self-limit to stay polite.
 LIMITS = {
     "pexels": [(200, 3600), (20000, 30 * 24 * 3600)],
     "pixabay": [(100, 60)],
+    "unsplash": [(50, 3600)],
     "wikipedia": [(100, 60)],
+    "commons": [(100, 60)],
+    "openverse": [(100, 60)],
 }
 
 

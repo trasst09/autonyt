@@ -141,15 +141,23 @@ def _parse_ideas(raw: str):
     return parsed
 
 
+def _word_count(text: str) -> int:
+    return len(text.split())
+
+
 def write_script(describe: str, idea_title: str) -> str:
     client = get_client()
-    # ~2.5 spoken words/sec at the sped-up short-form rate -> word window for
-    # the target length, so scripts land in the 30-60s range, not shorter.
-    lo_words = int(config.MIN_SECONDS * 2.5)
-    hi_words = int(config.MAX_SECONDS * 2.5)
-    prompt = f"""Write a spoken narration script for a short-form video (TikTok/Shorts style,
-{config.MIN_SECONDS}-{config.MAX_SECONDS} seconds when read aloud -- roughly {lo_words}-{hi_words} words,
-and NOT shorter than {lo_words} words so it fills at least {config.MIN_SECONDS} seconds).
+    wps = config.WORDS_PER_SECOND
+    sweet_lo = config.MIN_SECONDS          # e.g. 35
+    sweet_hi = config.MIN_SECONDS + 5      # e.g. 40 -- the target sweet spot
+    lo_words = int(sweet_lo * wps)         # floor, so it isn't too short
+    sweet_words = int(sweet_hi * wps)      # aim here
+    hi_words = int(config.MAX_SECONDS * wps)
+    prompt = f"""Write a spoken narration script for a short-form video (TikTok/Shorts style).
+AIM for about {sweet_lo}-{sweet_hi} seconds when read aloud -- roughly {lo_words}-{sweet_words} words.
+HARD REQUIREMENT: it must NOT be shorter than {lo_words} words -- that is a strict minimum, not a
+suggestion. It may run longer if the story needs it, up to {config.MAX_SECONDS} seconds
+({hi_words} words) max -- but the sweet spot is {sweet_lo}-{sweet_hi} seconds.
 
 Video description: {describe}
 Specific angle: {idea_title}
@@ -161,44 +169,104 @@ Rules:
 - Output ONLY the narration text, nothing else (no title, no stage directions)
 """
     log.info("Writing script for idea: %r", idea_title)
-    return _chat(client, prompt, temperature=0.8)
+    script = _chat(client, prompt, temperature=0.8)
+
+    # Small/free models often ignore the word-count target and default to a
+    # habitual short length regardless of what's asked -- so enforce the floor
+    # instead of trusting it, rather than silently shipping an under-length video.
+    for _ in range(3):
+        words = _word_count(script)
+        if words >= lo_words:
+            break
+        log.warning("Script for %r came back short (%d words, need >= %d); asking model to expand.",
+                    idea_title, words, lo_words)
+        expand_prompt = f"""This narration script is only {words} words, but it is a STRICT
+REQUIREMENT that it be AT LEAST {lo_words} words -- aim for {sweet_words}+ to be safely over that
+floor -- to fill {sweet_lo}-{sweet_hi} seconds when read aloud. Rewrite it, adding more detail,
+examples, or story beats to reach that length -- keep the same subject, hook opening, and
+punchy-takeaway ending. Count your words before answering; if you're unsure, write more rather
+than less.
+
+CURRENT SCRIPT:
+{script}
+
+Output ONLY the rewritten narration text, nothing else (no title, no stage directions)."""
+        script = _chat(client, expand_prompt, temperature=0.7)
+    return script
 
 
-def visual_keywords(topic: str, subject: str, script_text: str, n: int = 4) -> list[str]:
-    """Ask the model for `n` concrete, stock-photo-searchable image keywords that
-    illustrate the narration IN ORDER, so images can change through the video.
-    Best-effort: returns [] on any failure (caller falls back)."""
+def visual_keywords(topic: str, subject: str, script_text: str, max_n: int = 24) -> list[dict]:
+    """Ask the model to find its OWN moments in the narration that deserve an
+    illustrating image -- however many that naturally is, not a forced count --
+    each with a "cue": a short exact quote marking WHERE that image should come on
+    screen, so a new image appears exactly when the script moves on to something new.
+    Returns a list of {"query", "cue"}. Best-effort: returns [] on any failure
+    (caller falls back). `max_n` is just a sanity ceiling, not a target."""
     prompt = f"""Here is a short-form video narration about "{topic}" ({subject}).
-List {n} concrete image search keywords (1-3 words each) for stock photos that
-illustrate the narration IN ORDER as it's spoken. Each must be a real, filmable
-thing -- an object, place, animal, or scene -- NOT an abstract idea.
+Go through the narration IN ORDER and pick out every moment worth illustrating with an image.
+Err on the side of MORE images rather than fewer: start a new image whenever the topic shifts,
+AND whenever the narration mentions a specific named subject -- a named person, place, event,
+object, or number/statistic -- even if the broader topic hasn't changed. Concrete, nameable
+things each deserve their own image. Don't repeat the same image back to back, but do give two
+different specific subjects (e.g. two different named people or places) separate images. Use
+your judgment on how many that is, but default to generous: use most of your budget of at most
+{max_n} images unless the narration is genuinely sparse on concrete, nameable subjects.
+
+For each moment give:
+  - "query": a concrete image search keyword (1-3 words) -- a real, filmable thing
+    (object, place, animal, person, scene), NOT an abstract idea.
+  - "cue": a SHORT phrase (3-6 words) copied EXACTLY, word-for-word, from the narration
+    below, marking the spot where that image should appear on screen.
 
 NARRATION:
 {script_text}
 
-Respond ONLY with a JSON array of exactly {n} short strings, nothing else."""
+Respond ONLY with a JSON array of objects (as many as the narration calls for, up to
+{max_n}), nothing else. Example:
+[{{"query": "wildfire", "cue": "they burn like torches"}}, {{"query": "Aleppo pine", "cue": "most of those trees"}}]"""
     try:
-        kws = _parse_ideas(_chat(get_client(), prompt, temperature=0.5))
+        scenes = _parse_scenes(_chat(get_client(), prompt, temperature=0.5), max_n)
     except Exception:
         log.exception("visual_keywords call failed; caller will fall back.")
         return []
-    return kws[:n] if kws else []
+    return scenes or []
+
+
+def _parse_scenes(raw: str, n: int):
+    candidate = _extract_json_array(raw)
+    try:
+        parsed = json.loads(candidate)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(parsed, list):
+        return None
+    scenes = []
+    for item in parsed:
+        if isinstance(item, dict) and str(item.get("query", "")).strip():
+            scenes.append({"query": str(item["query"]).strip(),
+                           "cue": str(item.get("cue", "")).strip()})
+        elif isinstance(item, str) and item.strip():  # tolerate a bare keyword
+            scenes.append({"query": item.strip(), "cue": ""})
+    return scenes[:n] or None
 
 
 def generate_dialogue(describe: str, speakers: list[str], max_seconds: int = 60) -> list[dict]:
     """Return a back-and-forth dialogue as [{"speaker": <name>, "line": ...}, ...],
     using only the given speaker names, timed to land in the target length window."""
     client = get_client()
-    word_budget = int(max_seconds * 2.2)  # ~sped-up short-form pacing
-    min_words = int(config.MIN_SECONDS * 2.2)
+    wps = config.WORDS_PER_SECOND
+    sweet_hi = config.MIN_SECONDS + 5              # target sweet spot, e.g. 40s
+    min_words = int(config.MIN_SECONDS * wps)      # floor
+    word_budget = int(sweet_hi * wps)              # aim here (keeps it near the sweet spot)
     names = ", ".join(speakers)
     tones = "neutral, excited, angry, shouting, sarcastic, deadpan, smug, confused, nervous, sad, whisper"
     prompt = f"""Write a funny, fast-paced dialogue between {names} based on this brief: "{describe}",
 in the style of Family Guy cutaway banter.
 
 Rules:
-- {config.MIN_SECONDS}-{max_seconds} seconds total when read aloud -- between {min_words} and {word_budget}
-  words across ALL lines combined (at least {min_words} so it isn't too short).
+- AIM for {config.MIN_SECONDS}-{sweet_hi} seconds total when read aloud (up to {max_seconds}s max) --
+  between {min_words} and {word_budget} words across ALL lines combined. HARD REQUIREMENT: at
+  least {min_words} words total -- that is a strict minimum, not a suggestion.
 - Write NATURAL, FLOWING spoken lines -- complete thoughts (1-2 full sentences each),
   not clipped one- or two-word fragments. It should sound like a real conversation
   with momentum, not a choppy list.
@@ -216,20 +284,42 @@ Rules:
     log.info("Writing dialogue for %r among %s", describe, speakers)
     raw = _chat(client, prompt, temperature=0.9)
     turns = _parse_turns(raw, speakers)
-    if turns is not None:
-        return turns
-
-    log.warning("Dialogue wasn't valid JSON, attempting repair. Raw: %.200s", raw)
-    repair = f"""Fix this into ONLY a valid JSON array of objects with keys "speaker"
+    if turns is None:
+        log.warning("Dialogue wasn't valid JSON, attempting repair. Raw: %.200s", raw)
+        repair = f"""Fix this into ONLY a valid JSON array of objects with keys "speaker"
 (one of {speakers}) and "line". No markdown, no commentary.
 
 TEXT TO FIX:
 {raw}
 """
-    turns = _parse_turns(_chat(client, repair, temperature=0.0), speakers)
-    if turns is not None:
-        return turns
-    raise ValueError("Could not get a valid dialogue JSON from the model.")
+        turns = _parse_turns(_chat(client, repair, temperature=0.0), speakers)
+        if turns is None:
+            raise ValueError("Could not get a valid dialogue JSON from the model.")
+
+    # Small/free models often ignore the word-count target and default to a
+    # habitual short length regardless of what's asked -- so enforce the floor
+    # instead of trusting it, rather than silently shipping an under-length video.
+    for _ in range(3):
+        words = sum(_word_count(t["line"]) for t in turns)
+        if words >= min_words:
+            break
+        log.warning("Dialogue came back short (%d words, need >= %d); asking model to expand.",
+                    words, min_words)
+        expand_prompt = f"""This dialogue is only {words} words total, but it is a STRICT
+REQUIREMENT that it be AT LEAST {min_words} words -- aim for {word_budget}+ to be safely over that
+floor -- to fill {config.MIN_SECONDS}-{sweet_hi} seconds when read aloud. Add more back-and-forth
+banter -- more lines and/or longer lines -- keeping the same characters, brief, tone variety, and
+energy. Count the total words before answering; if you're unsure, write more rather than less.
+
+CURRENT DIALOGUE (JSON):
+{json.dumps(turns)}
+
+Use ONLY these exact lowercase speaker names: {speakers}. Output ONLY a JSON array of objects
+with keys "speaker", "tone", "line" -- one of {tones} for "tone" -- nothing else."""
+        new_turns = _parse_turns(_chat(client, expand_prompt, temperature=0.7), speakers)
+        if new_turns is not None:
+            turns = new_turns
+    return turns
 
 
 def _parse_turns(raw: str, speakers: list[str]):

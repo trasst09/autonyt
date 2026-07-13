@@ -55,10 +55,16 @@ CHARACTER_MARGIN = int(os.environ.get("CHARACTER_MARGIN", "80"))
 VIDEO_WIDTH = 1080
 VIDEO_HEIGHT = 1920
 FPS = 30
-# Ideal short-form length window (seconds): scripts aim to land between these,
-# and assembly hard-caps anything longer than MAX_SECONDS as a safety net.
-MIN_SECONDS = int(os.environ.get("MIN_SECONDS", "30"))
-MAX_SECONDS = int(os.environ.get("MAX_SECONDS", "60"))
+# Ideal short-form length window (seconds): scripts aim for the low end of this
+# (the "sweet spot" ~MIN..MIN+5), can run up to MAX, and assembly hard-caps
+# anything longer than MAX_SECONDS as a safety net.
+MIN_SECONDS = int(os.environ.get("MIN_SECONDS", "45"))
+MAX_SECONDS = int(os.environ.get("MAX_SECONDS", "75"))
+# Spoken words per second at the sped-up short-form rate -- used to turn the
+# target seconds into a word budget for the script. This is a CALIBRATION knob:
+# it depends on TTS_RATE and the voice, so if videos come out shorter/longer than
+# the target, nudge this (higher = longer scripts). Measured ~3.0 at TTS_RATE=+25%.
+WORDS_PER_SECOND = float(os.environ.get("WORDS_PER_SECOND", "3.0"))
 
 # Preset topic categories -- the dashboard shows these as a dropdown and the CLI
 # restricts --topic to them. The free-text "describe" is separate (the video's
@@ -84,22 +90,42 @@ def vcodec_args(encoder=None):
     return ["-c:v", "libx264", "-pix_fmt", "yuv420p"]
 
 # --- Stock images (optional; a relevant image is shown near the top of each video) ---
-# Free keys: https://www.pexels.com/api/ and https://pixabay.com/api/docs/
-# Set either or both in .env; if neither is set, videos build without a top image.
+# Free keys: https://www.pexels.com/api/, https://pixabay.com/api/docs/,
+# https://unsplash.com/developers. Wikipedia and Openverse need no key at all.
+# Set any subset in .env; if none are set, videos build without a top image.
 PEXELS_API_KEY = os.environ.get("PEXELS_API_KEY", "")
 PIXABAY_API_KEY = os.environ.get("PIXABAY_API_KEY", "")
+UNSPLASH_API_KEY = os.environ.get("UNSPLASH_API_KEY", "")
 # Top image overlay geometry: width as a fraction of the frame, top margin in px.
 IMAGE_WIDTH_FRAC = float(os.environ.get("IMAGE_WIDTH_FRAC", "0.9"))
 IMAGE_MARGIN_TOP = int(os.environ.get("IMAGE_MARGIN_TOP", "120"))
-# How many images to cycle through the video (one per script "scene"). The
-# script step picks this many visual keywords; each image shows for its slice of
-# the runtime. 1 = the old single-image behaviour.
-IMAGE_COUNT = int(os.environ.get("IMAGE_COUNT", "4"))
-# Image sources to try, in priority order. "wikipedia" needs no key (lead image
-# of the best-matching article); "pexels"/"pixabay" need keys above. Reorder or
-# trim via the IMAGE_SOURCES env var, e.g. "wikipedia,pexels".
+# How long a scene image stays on screen after its cue before disappearing again
+# (if the next image's cue hasn't already arrived sooner). Leaves a blank gap
+# between images instead of covering the video contiguously.
+IMAGE_HOLD_SECONDS = float(os.environ.get("IMAGE_HOLD_SECONDS", "5"))
+# Images cycle through the video (one per script "scene") -- but WHEN and HOW MANY
+# is decided by the script step itself (script_gen.visual_keywords), which places
+# a new image only when the narration's visual focus actually changes. This knob
+# is just a sanity ceiling on that count, scaled to video length so it never
+# meaningfully constrains a normal script. Minimum is always 1.
+SECONDS_PER_IMAGE = float(os.environ.get("SECONDS_PER_IMAGE", "2"))
+
+
+def image_cap_for(duration: float) -> int:
+    """Upper bound on scene images for a video of this length -- a safety
+    ceiling, not a target; the actual count is the model's call."""
+    return max(1, round(duration / SECONDS_PER_IMAGE))
+
+
+# Image sources to try, in priority order. Wikipedia, Commons, and Openverse are
+# first by default: all three are keyless and unlimited (Commons is Wikipedia's
+# own media search, broader than one article's lead image; Openverse itself
+# aggregates CC images from Flickr, Wikimedia Commons, museums, and more), so
+# most images come from them and the rate-limited stock APIs (pexels/pixabay/
+# unsplash, need keys above) are only a fallback. Reorder/trim via IMAGE_SOURCES,
+# e.g. "pexels,wikipedia".
 IMAGE_SOURCES = [s.strip().lower() for s in os.environ.get(
-    "IMAGE_SOURCES", "pexels,pixabay,wikipedia").split(",") if s.strip()]
+    "IMAGE_SOURCES", "wikipedia,commons,openverse,pexels,pixabay,unsplash").split(",") if s.strip()]
 # Cross-run call ticker (keeps us under the free-tier rate limits; see ratelimit.py).
 API_USAGE_FILE = os.environ.get("API_USAGE_FILE", ".api_usage.json")
 
